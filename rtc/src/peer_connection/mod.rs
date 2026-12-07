@@ -243,6 +243,7 @@ pub(crate) mod handler;
 mod internal;
 pub mod message;
 pub mod sdp;
+pub mod security;
 pub mod state;
 pub mod transport;
 
@@ -398,6 +399,7 @@ where
     media_engine: MediaEngine,
     setting_engine: SettingEngine,
     interceptor: I,
+    dtls_peer_authenticator: Option<std::sync::Arc<dyn security::DtlsPeerAuthenticator>>,
 }
 
 impl Default for RTCPeerConnectionBuilder<NoopInterceptor> {
@@ -407,6 +409,7 @@ impl Default for RTCPeerConnectionBuilder<NoopInterceptor> {
             media_engine: MediaEngine::default(),
             setting_engine: SettingEngine::default(),
             interceptor: NoopInterceptor::new(),
+            dtls_peer_authenticator: None,
         }
     }
 }
@@ -576,7 +579,13 @@ where
             media_engine: self.media_engine,
             setting_engine: self.setting_engine,
             interceptor: interceptor_registry.build(),
+            dtls_peer_authenticator: self.dtls_peer_authenticator,
         }
+    }
+
+    pub fn with_dtls_peer_authenticator(mut self, authenticator: std::sync::Arc<dyn security::DtlsPeerAuthenticator>) -> Self {
+        self.dtls_peer_authenticator = Some(authenticator);
+        self
     }
 
     /// Builds the RTCPeerConnection with the configured settings.
@@ -603,11 +612,15 @@ where
     /// # }
     /// ```
     pub fn build(self) -> Result<RTCPeerConnection<I>> {
+        self.setting_engine.sctp_protected_wire_limit()?;
+        let authenticator = self.dtls_peer_authenticator.ok_or_else(||
+            Error::Other("independently enrolled native peer authority is required".to_owned()))?;
         RTCPeerConnection::new(
             self.configuration,
             self.media_engine,
             self.setting_engine,
             self.interceptor,
+            authenticator,
         )
     }
 }
@@ -666,6 +679,11 @@ where
     ice_restart_requested: Option<RTCOfferOptions>,
     negotiation_needed_state: NegotiationNeededState,
     is_negotiation_ongoing: bool,
+    pub(crate) terminal_stopped: bool,
+    pub(crate) security_suspended: bool,
+    pub(crate) security_retirement_complete: bool,
+    pub(crate) used_data_channel_ids: std::collections::HashSet<RTCDataChannelId>,
+    pub(crate) pending_data_channel_closes: std::collections::HashSet<RTCDataChannelId>,
 }
 
 impl<I> RTCPeerConnection<I>
@@ -1089,7 +1107,10 @@ where
 
         // Parse SDP (skip for rollback as content is ignored per spec)
         if local_description.sdp_type != RTCSdpType::Rollback {
-            local_description.parsed = Some(local_description.unmarshal()?);
+            let parsed = local_description.unmarshal()?;
+            sdp::validate_sframe_description(&parsed)?;
+            self.validate_description_transport(&parsed, true)?;
+            local_description.parsed = Some(parsed);
         }
         self.set_description(&local_description, StateChangeOp::SetLocal)?;
 
@@ -1153,12 +1174,14 @@ where
                 // then, we create_answer() and set_local_description() here
                 // Now we should have done SDP negotiation.
                 // Therefore, it is ready to start sctp and rtp.
+                if sdp::has_active_data_channel(parsed_local_description) && sdp::has_active_data_channel(parsed_remote_description) {
                 self.sctp_transport_mut().start(
                     dtls_role,
                     remote_caps,
                     local_sctp_port,
                     remote_sctp_port,
                 )?;
+                }
                 self.start_rtp(remote_description)?;
             }
         }
@@ -1263,7 +1286,10 @@ where
 
         // Parse SDP (skip for rollback as content is ignored per spec)
         if remote_description.sdp_type != RTCSdpType::Rollback {
-            remote_description.parsed = Some(remote_description.unmarshal()?);
+            let parsed = remote_description.unmarshal()?;
+            sdp::validate_sframe_description(&parsed)?;
+            self.validate_description_transport(&parsed, false)?;
+            remote_description.parsed = Some(parsed);
         }
         self.set_description(&remote_description, StateChangeOp::SetRemote)?;
 
@@ -1493,7 +1519,7 @@ where
                     RTCIceRole::Controlled
                 };
 
-                let remote_dtls_role = RTCDtlsRole::from(parsed_remote_description);
+                let remote_dtls_role = self.validate_description_transport(parsed_remote_description, false)?;
                 log::trace!(
                     "start_transports: local_ice_role={local_ice_role}, remote_dtls_role={remote_dtls_role}"
                 );
@@ -1539,17 +1565,79 @@ where
                 // then, after call set_remote_description here,
                 // Now we should have done SDP negotiation.
                 // Therefore, it is ready to start sctp and rtp.
+                if sdp::has_active_data_channel(parsed_local_description) && sdp::has_active_data_channel(parsed_remote_description) {
                 self.sctp_transport_mut().start(
                     dtls_role,
                     remote_caps,
                     local_sctp_port,
                     remote_sctp_port,
                 )?;
+                }
                 self.start_rtp(remote_description)?;
             }
         }
 
         Ok(())
+    }
+
+    fn validate_description_transport(&self,
+        parsed: &::sdp::description::session::SessionDescription, local: bool) -> Result<RTCDtlsRole> {
+        let mut setup = None;
+        for attributes in std::iter::once(&parsed.attributes)
+            .chain(parsed.media_descriptions.iter().map(|media| &media.attributes)) {
+            for key in ["fingerprint", "setup"] {
+                if attributes.iter().filter(|attribute| attribute.key == key).count() > 1 {
+                    return Err(Error::Other("ambiguous DTLS transport attribute".to_owned()));
+                }
+            }
+            if let Some(attribute) = attributes.iter().find(|attribute| attribute.key == "setup") {
+                let role = attribute.value.as_deref().ok_or(Error::ErrInvalidDTLSStart)?;
+                if !matches!(role, "active" | "passive" | "actpass")
+                    || setup.is_some_and(|previous| previous != role) {
+                    return Err(Error::ErrInvalidDTLSStart);
+                }
+                setup = Some(role);
+            }
+            if attributes.iter().any(|attribute| attribute.key == "fingerprint" && attribute.value.is_none()) {
+                return Err(Error::ErrSessionDescriptionInvalidFingerprint);
+            }
+        }
+        let role = match setup.ok_or(Error::ErrInvalidDTLSStart)? {
+            "active" => RTCDtlsRole::Client,
+            "passive" => RTCDtlsRole::Server,
+            _ => RTCDtlsRole::Auto,
+        };
+        let (value, algorithm) = extract_fingerprint(parsed)?;
+        let fingerprint = RTCDtlsFingerprint { algorithm, value };
+        let transport = self.dtls_transport();
+        if local {
+            let digest = transport::dtls::fingerprint_sha256(&fingerprint)?;
+            let certificate = transport.certificates.first().ok_or(Error::ErrNonCertificate)?;
+            if !certificate.get_fingerprints().iter().any(|candidate|
+                transport::dtls::fingerprint_sha256(candidate).ok() == Some(digest)) {
+                return Err(Error::ErrNoMatchingCertificateFingerprint);
+            }
+            if role != RTCDtlsRole::Auto && transport.role() != RTCDtlsRole::Auto && role != transport.role() {
+                return Err(Error::ErrInvalidDTLSStart);
+            }
+        } else {
+            transport.validate_peer_parameters(&DTLSParameters { role, fingerprints: vec![fingerprint] })?;
+        }
+        if sdp::has_active_data_channel(parsed) {
+            let wire_limit = get_application_media_section_max_message_size(parsed)
+                .ok_or_else(|| Error::Other("missing protected SCTP wire limit".to_owned()))?;
+            if local && wire_limit != self.setting_engine.sctp_protected_wire_limit()? {
+                return Err(Error::Other("local SDP changed the configured protected SCTP wire limit".to_owned()));
+            }
+        }
+        let previous = if local { self.current_local_description.as_ref() } else { self.current_remote_description.as_ref() };
+        if !self.security_suspended && let Some(previous) = previous.and_then(|description| description.parsed.as_ref())
+            && sdp::has_active_data_channel(previous) && sdp::has_active_data_channel(parsed)
+            && (get_application_media_section_sctp_port(previous) != get_application_media_section_sctp_port(parsed)
+                || get_application_media_section_max_message_size(previous) != get_application_media_section_max_message_size(parsed)) {
+            return Err(Error::Other("SCTP transport parameter changes require an authenticated rekey".to_owned()));
+        }
+        Ok(role)
     }
 
     /// Returns the remote session description.
@@ -1815,9 +1903,15 @@ where
             }
         }
 
+        if self.terminal_stopped || self.security_suspended || self.pipeline_context.dtls_handler_context.remote_closed
+            || self.used_data_channel_ids.contains(&id)
+            || self.pending_data_channel_closes.contains(&id) || self.data_channels.contains_key(&id) {
+            return Err(Error::Other("data channel identity is unavailable in this security epoch".to_owned()));
+        }
         let data_channel = RTCDataChannelInternal::new(id, params);
 
         self.data_channels.insert(id, data_channel);
+        self.used_data_channel_ids.insert(id);
 
         self.trigger_negotiation_needed();
 
@@ -2235,3 +2329,4 @@ where
             .snapshot_with_selector(now, selector)
     }
 }
+

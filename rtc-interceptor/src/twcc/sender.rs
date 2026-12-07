@@ -76,6 +76,12 @@ impl<P> TwccSenderInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> TwccSenderInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.next_sequence_number = 0;
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_write(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         // Add transport-wide CC sequence number to outgoing RTP packets
         if let Packet::Rtp(ref mut rtp_packet) = msg.message
@@ -323,3 +329,4 @@ mod tests {
         }
     }
 }
+

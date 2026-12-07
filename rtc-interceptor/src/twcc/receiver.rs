@@ -127,6 +127,15 @@ impl<P> TwccReceiverInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> TwccReceiverInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.write_queue.clear();
+        self.recorder = None;
+        self.start_time = None;
+        self.next_timeout = None;
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Process incoming RTP packets with TWCC extension
         if let Packet::Rtp(ref rtp_packet) = msg.message
@@ -430,3 +439,4 @@ mod tests {
         assert!(timeout.is_some());
     }
 }
+

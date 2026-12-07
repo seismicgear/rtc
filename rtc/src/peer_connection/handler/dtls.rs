@@ -1,151 +1,236 @@
 use crate::peer_connection::configuration::setting_engine::ReplayProtection;
 use crate::peer_connection::event::RTCEventInternal;
-use crate::peer_connection::handler::DEFAULT_TIMEOUT_DURATION;
-use crate::peer_connection::message::internal::{
-    DTLSMessage, RTCMessageInternal, TaggedRTCMessageInternal,
-};
+use crate::peer_connection::handler::peer_auth::{self, PeerProofExchange, Record};
+use crate::peer_connection::message::internal::{DTLSMessage, RTCMessageInternal, TaggedRTCMessageInternal};
+use crate::peer_connection::security::{AuthenticatedDtlsSession, DtlsChannelBinding, DtlsPeerAuthenticator, PeerSecurityGate};
 use crate::peer_connection::transport::dtls::RTCDtlsTransport;
 use crate::peer_connection::transport::dtls::role::RTCDtlsRole;
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
 use crate::statistics::accumulator::{CertificateStatsAccumulator, RTCStatsAccumulator};
-use dtls::endpoint::EndpointEvent;
-use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
-use dtls::state::State;
-use log::{debug, warn};
-use sha2::{Digest, Sha256};
+use bytes::BytesMut;
+use dtls::native::{NativeConnection, NegotiatedDtls};
+use sha2::{Digest, Sha512};
 use shared::TransportContext;
 use shared::error::{Error, Result};
 use srtp::option::{srtcp_replay_protection, srtp_replay_protection};
 use srtp::protection_profile::ProtectionProfile;
 use std::collections::VecDeque;
-use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const MAX_NATIVE_QUEUE: usize = 512;
+const AUTHENTICATION_EXPORTER: &[u8] = b"EXPORTER-KI-RTC-Peer-Authentication-v1";
+const PAYLOAD_EXPORTER: &[u8] = b"EXPORTER-KI-RTC-Payload-v1";
 
 #[derive(Default)]
 pub(crate) struct DtlsHandlerContext {
     pub(crate) dtls_transport: RTCDtlsTransport,
-
+    pub(crate) security: Arc<PeerSecurityGate>,
+    pub(crate) authenticator: Option<Arc<dyn DtlsPeerAuthenticator>>,
+    exchange: Option<PeerProofExchange>,
+    pub(crate) needs_retirement: bool,
+    pub(crate) remote_closed: bool,
     pub(crate) read_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) write_outs: VecDeque<TaggedRTCMessageInternal>,
     pub(crate) event_outs: VecDeque<RTCEventInternal>,
 }
 
 impl DtlsHandlerContext {
-    pub(crate) fn new(dtls_transport: RTCDtlsTransport) -> Self {
-        Self {
-            dtls_transport,
-            read_outs: VecDeque::new(),
-            write_outs: VecDeque::new(),
-            event_outs: VecDeque::new(),
+    pub(crate) fn new(dtls_transport: RTCDtlsTransport, authenticator: Arc<dyn DtlsPeerAuthenticator>) -> Self {
+        Self { dtls_transport, authenticator: Some(authenticator), ..Default::default() }
+    }
+    pub(crate) fn suspend(&mut self) {
+        self.security.suspend();
+        self.dtls_transport.suspend();
+        self.exchange = None;
+        self.read_outs.clear();
+        self.write_outs.clear();
+        self.event_outs.clear();
+        self.needs_retirement = false;
+        self.remote_closed = false;
+    }
+    pub(crate) fn restart(&mut self, authenticator: Arc<dyn DtlsPeerAuthenticator>, now: Instant) -> Result<()> {
+        self.suspend();
+        self.security.restart()?;
+        self.authenticator = Some(authenticator);
+        if let Err(error) = self.dtls_transport.restart(now) {
+            self.security.suspend();
+            return Err(error);
         }
+        Ok(())
     }
 }
 
-/// DtlsHandler implements DTLS Protocol handling
 pub(crate) struct DtlsHandler<'a> {
     ctx: &'a mut DtlsHandlerContext,
     stats: &'a mut RTCStatsAccumulator,
 }
 
+fn drain_native(native: &mut NativeConnection, queue: &mut VecDeque<TaggedRTCMessageInternal>, now: Instant) -> Result<()> {
+    while let Some(datagram) = native.poll_datagram() {
+        if queue.len() >= MAX_NATIVE_QUEUE { return Err(Error::Other("native DTLS output bound exceeded".to_owned())); }
+        queue.push_back(TaggedRTCMessageInternal {
+            now, transport: TransportContext::default(),
+            message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(datagram.as_slice()))),
+        });
+    }
+    Ok(())
+}
+
 impl<'a> DtlsHandler<'a> {
-    pub(crate) fn new(ctx: &'a mut DtlsHandlerContext, stats: &'a mut RTCStatsAccumulator) -> Self {
-        DtlsHandler { ctx, stats }
+    pub(crate) fn new(ctx: &'a mut DtlsHandlerContext, stats: &'a mut RTCStatsAccumulator) -> Self { Self { ctx, stats } }
+    pub(crate) fn name(&self) -> &'static str { "DtlsHandler" }
+
+    fn fail(&mut self) {
+        self.ctx.suspend();
+        self.ctx.needs_retirement = true;
+        self.ctx.dtls_transport.state_change(RTCDtlsTransportState::Failed);
     }
 
-    pub(crate) fn name(&self) -> &'static str {
-        "DtlsHandler"
-    }
-
-    /// Update stats when DTLS handshake completes
-    fn update_dtls_stats_from_profile(
-        &mut self,
-        srtp_profile: SrtpProtectionProfile,
-        peer_certificates: &[Vec<u8>],
-        dtls_cipher: Option<String>,
-    ) {
-        // Update transport DTLS state
-        self.stats
-            .transport
-            .on_dtls_state_changed(RTCDtlsTransportState::Connected);
-
-        // Update DTLS role from transport
-        self.stats.transport.dtls_role = self.ctx.dtls_transport.dtls_role;
-
-        // Update SRTP cipher from DTLS negotiation
-        let srtp_cipher = match srtp_profile {
-            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm => "SRTP_AEAD_AES_128_GCM",
-            SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm => "SRTP_AEAD_AES_256_GCM",
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 => "SRTP_AES128_CM_HMAC_SHA1_80",
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32 => "SRTP_AES128_CM_HMAC_SHA1_32",
-            _ => "Unknown",
-        };
-        self.stats.transport.srtp_cipher = srtp_cipher.to_string();
-
-        // Update TLS version
-        self.stats.transport.tls_version = "DTLS 1.2".to_string();
-
-        // Update DTLS cipher from the negotiated cipher suite
-        if let Some(cipher) = dtls_cipher {
-            self.stats.transport.dtls_cipher = cipher;
-        }
-
-        // Register local certificate and set local_certificate_id
-        if let Some(local_cert) = self.ctx.dtls_transport.certificates.first() {
-            let fingerprints = local_cert.get_fingerprints();
-            if let Some(fp) = fingerprints.first() {
-                // Register certificate in accumulator
-                // Use hex encoding for certificate (base64 would need additional dependency)
-                if let Some(der) = local_cert.dtls_certificate.certificate.first() {
-                    self.stats.register_certificate(
-                        fp.value.clone(),
-                        CertificateStatsAccumulator {
-                            fingerprint: fp.value.clone(),
-                            fingerprint_algorithm: fp.algorithm.clone(),
-                            base64_certificate: hex::encode(der.as_ref()),
-                            issuer_certificate_id: String::new(),
-                        },
-                    );
+    fn drive(&mut self, now: Instant) -> Result<()> {
+        if self.ctx.security.suspended() { return Ok(()); }
+        if self.ctx.security.admitted() { self.ctx.security.check()?; }
+        if self.ctx.remote_closed { return Ok(()); }
+        let local_is_client = self.ctx.dtls_transport.role() == RTCDtlsRole::Client;
+        let Some(native) = self.ctx.dtls_transport.native.as_mut() else { return Ok(()); };
+        if native.is_closed() {
+            // A clean close can follow the final application record in the same
+            // datagram. Keep only those already authenticated records available
+            // until the application drains them, then retire the whole epoch.
+            native.negotiated().ok_or(Error::ErrConnectionClosed)?;
+            let exchange = self.ctx.exchange.as_mut().filter(|exchange| exchange.activated)
+                .ok_or(Error::ErrConnectionClosed)?;
+            self.ctx.security.check()?;
+            while let Some(record) = native.poll_application_data() {
+                if let Record::Sctp(payload) = peer_auth::parse_record(&record, local_is_client)? {
+                    self.ctx.security.check()?;
+                    if self.ctx.read_outs.len() >= MAX_NATIVE_QUEUE {
+                        return Err(Error::Other("native DTLS input bound exceeded".to_owned()));
+                    }
+                    self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
+                        now, transport: TransportContext::default(),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(payload))),
+                    });
                 }
-
-                // Set local certificate ID in transport stats
-                self.stats.transport.local_certificate_id = fp.value.clone();
+            }
+            exchange.authorization()?.check()?;
+            native.close(now)?;
+            self.ctx.write_outs.clear();
+            self.ctx.remote_closed = true;
+            return Ok(());
+        }
+        if !native.is_handshake_complete() { return drain_native(native, &mut self.ctx.write_outs, now); }
+        let facts = native.negotiated().ok_or(Error::ErrDtlsTransportNotStarted)?;
+        if facts.protocol_version != 0xfefc || facts.named_group != 0x11ec || facts.srtp_profile != 0x0008
+            || facts.cipher_suite != 0x1302 {
+            return Err(Error::Other("native DTLS negotiation did not meet the protected profile".to_owned()));
+        }
+        let authenticator = self.ctx.authenticator.as_ref().ok_or_else(crate::peer_connection::security::denied)?;
+        if self.ctx.exchange.is_none() {
+            let mut context = b"ki.rtc.channel.v1\0".to_vec();
+            context.extend_from_slice(&facts.protocol_version.to_be_bytes());
+            context.extend_from_slice(&facts.named_group.to_be_bytes());
+            context.extend_from_slice(&facts.srtp_profile.to_be_bytes());
+            context.extend_from_slice(&facts.client_certificate_sha256);
+            context.extend_from_slice(&facts.server_certificate_sha256);
+            let mut authentication_exporter = Zeroizing::new([0u8; 64]);
+            native.export_keying_material(AUTHENTICATION_EXPORTER, &context, &mut authentication_exporter[..])?;
+            let channel = DtlsChannelBinding {
+                protocol_version: facts.protocol_version, named_group: facts.named_group, srtp_profile: facts.srtp_profile,
+                local_is_client,
+                client_certificate_sha256: facts.client_certificate_sha256,
+                server_certificate_sha256: facts.server_certificate_sha256,
+                authentication_exporter,
+            };
+            self.ctx.exchange = Some(PeerProofExchange::new(channel, authenticator.as_ref(), now)?);
+        }
+        let exchange = self.ctx.exchange.as_mut().ok_or(Error::ErrDtlsTransportNotStarted)?;
+        while let Some(record) = native.poll_application_data() {
+            match peer_auth::parse_record(&record, exchange.channel.local_is_client())? {
+                Record::Sctp(payload) => {
+                    if !exchange.activated { continue; }
+                    self.ctx.security.check()?;
+                    if self.ctx.read_outs.len() >= MAX_NATIVE_QUEUE { return Err(Error::Other("native DTLS input bound exceeded".to_owned())); }
+                    self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
+                        now, transport: TransportContext::default(),
+                        message: RTCMessageInternal::Dtls(DTLSMessage::Raw(BytesMut::from(payload))),
+                    });
+                }
+                control => exchange.receive(control, authenticator.as_ref(), now)?,
             }
         }
-
-        // Register remote certificate and set remote_certificate_id
-        if let Some(peer_cert_der) = peer_certificates.first() {
-            // Compute fingerprint from peer certificate
-            let mut hasher = Sha256::new();
-            hasher.update(peer_cert_der);
-            let hash = hasher.finalize();
-            let fingerprint: String = hash
-                .iter()
-                .map(|b| format!("{:02x}", b))
-                .collect::<Vec<_>>()
-                .join(":");
-
-            let cert_id = format!("remote-certificate-{}", &fingerprint[..8]);
-
-            // Register remote certificate in accumulator
-            self.stats.register_certificate(
-                cert_id.clone(),
-                CertificateStatsAccumulator {
-                    fingerprint,
-                    fingerprint_algorithm: "sha-256".to_string(),
-                    base64_certificate: hex::encode(peer_cert_der),
-                    issuer_certificate_id: String::new(),
-                },
-            );
-
-            // Set remote certificate ID in transport stats
-            self.stats.transport.remote_certificate_id = cert_id;
+        let flight = exchange.flight(now)?;
+        let sent_flight = !flight.is_empty();
+        for record in flight {
+            native.write_application_data(&record, now)?;
+            drain_native(native, &mut self.ctx.write_outs, now)?;
         }
+        if sent_flight { exchange.mark_flight_sent(); }
+        let mut activated = false;
+        if exchange.ready() && !exchange.activated {
+            let authorization = exchange.authorization()?;
+            let binding = authorization.binding().to_vec();
+            let mut exporter = Zeroizing::new([0u8; 64]);
+            native.export_keying_material(PAYLOAD_EXPORTER, &binding, &mut exporter[..])?;
+            let contexts = Self::srtp_contexts(native, exchange.channel.local_is_client(), &self.ctx.dtls_transport.replay_protection)?;
+            authorization.activate(AuthenticatedDtlsSession {
+                binding, authentication_exporter_sha512: Sha512::digest(exchange.channel.authentication_exporter()).into(),
+                payload_exporter: Some(exporter), authorization: authorization.clone(),
+            })?;
+            if let Err(error) = self.ctx.security.install(authorization.clone()) { authorization.revoke(); return Err(error); }
+            exchange.activated = true;
+            self.ctx.dtls_transport.state = RTCDtlsTransportState::Connected;
+            self.ctx.event_outs.push_back(RTCEventInternal::DTLSHandshakeComplete(Some(contexts.0), Some(contexts.1)));
+            activated = true;
+        }
+        drain_native(native, &mut self.ctx.write_outs, now)?;
+        if activated { self.update_stats(facts); }
+        Ok(())
+    }
+
+    fn srtp_contexts(native: &mut NativeConnection, client: bool, replay: &ReplayProtection)
+        -> Result<(srtp::context::Context, srtp::context::Context)> {
+        // RFC 5764 exporter layout: client key, server key, client salt, server salt.
+        let mut material = Zeroizing::new([0u8; 88]);
+        native.export_keying_material(b"EXTRACTOR-dtls_srtp", &[], &mut material[..])?;
+        let (local_key, remote_key, local_salt, remote_salt) = if client {
+            (&material[..32], &material[32..64], &material[64..76], &material[76..88])
+        } else { (&material[32..64], &material[..32], &material[76..88], &material[64..76]) };
+        let local = srtp::context::Context::new(local_key, local_salt, ProtectionProfile::AeadAes256Gcm, None, None)?;
+        let remote = srtp::context::Context::new(remote_key, remote_salt, ProtectionProfile::AeadAes256Gcm,
+            Some(srtp_replay_protection(if replay.srtp == 0 { 64 } else { replay.srtp })),
+            Some(srtcp_replay_protection(if replay.srtcp == 0 { 64 } else { replay.srtcp })))?;
+        Ok((local, remote))
+    }
+
+    fn update_stats(&mut self, facts: NegotiatedDtls) {
+        self.stats.transport.on_dtls_state_changed(RTCDtlsTransportState::Connected);
+        self.stats.transport.dtls_role = self.ctx.dtls_transport.dtls_role;
+        self.stats.transport.srtp_cipher = "SRTP_AEAD_AES_256_GCM".to_owned();
+        self.stats.transport.tls_version = "DTLS 1.3".to_owned();
+        self.stats.transport.dtls_cipher = "TLS_AES_256_GCM_SHA384".to_owned();
+        if let Some(certificate) = self.ctx.dtls_transport.certificates.first() {
+            if let (Some(fingerprint), Some(der)) = (certificate.get_fingerprints().first(), certificate.dtls_certificate.certificate.first()) {
+                self.stats.register_certificate(fingerprint.value.clone(), CertificateStatsAccumulator {
+                    fingerprint: fingerprint.value.clone(), fingerprint_algorithm: fingerprint.algorithm.clone(),
+                    base64_certificate: hex::encode(der.as_ref()), issuer_certificate_id: String::new(),
+                });
+                self.stats.transport.local_certificate_id = fingerprint.value.clone();
+            }
+        }
+        let peer = if self.ctx.dtls_transport.role() == RTCDtlsRole::Client { facts.server_certificate_sha256 } else { facts.client_certificate_sha256 };
+        let fingerprint = peer.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":");
+        let id = format!("remote-certificate-{}", hex::encode(&peer[..4]));
+        self.stats.register_certificate(id.clone(), CertificateStatsAccumulator {
+            fingerprint, fingerprint_algorithm: "sha-256".to_owned(),
+            base64_certificate: String::new(), issuer_certificate_id: String::new(),
+        });
+        self.stats.transport.remote_certificate_id = id;
     }
 }
 
-impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RTCEventInternal>
-    for DtlsHandler<'a>
-{
+impl sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RTCEventInternal> for DtlsHandler<'_> {
     type Rout = TaggedRTCMessageInternal;
     type Wout = TaggedRTCMessageInternal;
     type Eout = RTCEventInternal;
@@ -153,283 +238,94 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     type Time = Instant;
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
-        if let RTCMessageInternal::Dtls(DTLSMessage::Raw(dtls_message)) = msg.message {
-            debug!("recv dtls RAW {:?}", msg.transport.peer_addr);
-
-            let mut messages = vec![];
-            let mut srtp_contexts = None;
-            let mut srtp_profile_for_stats: Option<SrtpProtectionProfile> = None;
-            let mut peer_certificates_for_stats: Vec<Vec<u8>> = vec![];
-            let mut dtls_cipher_for_stats: Option<String> = None;
-
-            let dtls_endpoint = self
-                .ctx
-                .dtls_transport
-                .dtls_endpoint
-                .as_mut()
-                .ok_or(Error::ErrDtlsTransportNotStarted)?;
-
-            for message in dtls_endpoint.read(
-                msg.now,
-                msg.transport.peer_addr,
-                msg.transport.ecn,
-                dtls_message,
-            )? {
-                match message {
-                    EndpointEvent::HandshakeComplete => {
-                        if let Some(state) =
-                            dtls_endpoint.get_connection_state(msg.transport.peer_addr)
-                        {
-                            debug!("dtls handshake complete");
-
-                            // Save profile for stats update after borrow ends
-                            srtp_profile_for_stats = Some(state.srtp_protection_profile());
-
-                            // Save peer certificates for stats
-                            peer_certificates_for_stats = state.peer_certificates.clone();
-
-                            // Save DTLS cipher suite for stats
-                            dtls_cipher_for_stats = state.cipher_suite().map(|cs| cs.to_string());
-
-                            let (local_srtp_context, remote_srtp_context) =
-                                DtlsHandler::update_srtp_contexts(
-                                    state,
-                                    &self.ctx.dtls_transport.replay_protection,
-                                )?;
-                            srtp_contexts = Some((local_srtp_context, remote_srtp_context));
-                        } else {
-                            warn!(
-                                "Unable to find connection state for {}",
-                                msg.transport.peer_addr
-                            );
-                        }
-                    }
-                    EndpointEvent::ApplicationData(message) => {
-                        debug!("recv dtls application RAW {:?}", msg.transport.peer_addr);
-                        messages.push(message);
-                    }
+        let native_record = matches!(&msg.message, RTCMessageInternal::Dtls(DTLSMessage::Raw(_)));
+        let result = (|| {
+            match msg.message {
+                RTCMessageInternal::Dtls(DTLSMessage::Raw(packet)) => {
+                    if self.ctx.security.suspended() || self.ctx.remote_closed { return Ok(()); }
+                    // ICE already admitted the selected source tuple before tunnelling.
+                    self.ctx.dtls_transport.select_path(msg.now)?;
+                    self.ctx.dtls_transport.native.as_mut().ok_or(Error::ErrDtlsTransportNotStarted)?
+                        .receive_datagram(&packet, msg.now)?;
+                    self.drive(msg.now)
                 }
+                RTCMessageInternal::Rtp(packet) => {
+                    if self.ctx.security.check().is_err() { return Ok(()); }
+                    self.ctx.read_outs.push_back(TaggedRTCMessageInternal { now: msg.now, transport: msg.transport, message: RTCMessageInternal::Rtp(packet) });
+                    Ok(())
+                }
+                message => { self.ctx.read_outs.push_back(TaggedRTCMessageInternal { now: msg.now, transport: msg.transport, message }); Ok(()) }
             }
-
-            while let Some(transmit) = dtls_endpoint.poll_transmit() {
-                self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                    now: transmit.now,
-                    transport: transmit.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-                });
-            }
-
-            if let Some((local_srtp_context, remote_srtp_context)) = srtp_contexts {
-                self.ctx
-                    .dtls_transport
-                    .state_change(RTCDtlsTransportState::Connected);
-
-                self.ctx
-                    .event_outs
-                    .push_back(RTCEventInternal::DTLSHandshakeComplete(
-                        Some(local_srtp_context),
-                        Some(remote_srtp_context),
-                    ));
-            }
-
-            // Update stats after dtls_endpoint borrow ends
-            if let Some(srtp_profile) = srtp_profile_for_stats {
-                self.update_dtls_stats_from_profile(
-                    srtp_profile,
-                    &peer_certificates_for_stats,
-                    dtls_cipher_for_stats,
-                );
-            }
-
-            for message in messages {
-                debug!("recv dtls application RAW {:?}", msg.transport.peer_addr);
-                self.ctx.read_outs.push_back(TaggedRTCMessageInternal {
-                    now: msg.now,
-                    transport: msg.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(message)),
-                });
-            }
-        } else {
-            // Bypass
-            debug!("bypass dtls read {:?}", msg.transport.peer_addr);
-            self.ctx.read_outs.push_back(msg);
-        }
-        Ok(())
+        })();
+        if result.is_err() && native_record { self.fail(); }
+        result
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
+        if self.ctx.security.check().is_err() { self.ctx.read_outs.clear(); return None; }
         self.ctx.read_outs.pop_front()
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
-        if let RTCMessageInternal::Dtls(DTLSMessage::Raw(dtls_message)) = msg.message {
-            debug!("send dtls RAW {:?}", msg.transport.peer_addr);
-
-            let dtls_endpoint = self
-                .ctx
-                .dtls_transport
-                .dtls_endpoint
-                .as_mut()
-                .ok_or(Error::ErrDtlsTransportNotStarted)?;
-
-            dtls_endpoint.write(msg.transport.peer_addr, &dtls_message)?;
-            while let Some(transmit) = dtls_endpoint.poll_transmit() {
-                self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                    now: transmit.now,
-                    transport: transmit.transport,
-                    message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-                });
+        if self.ctx.remote_closed { return Err(Error::ErrConnectionClosed); }
+        let result = (|| {
+            match msg.message {
+                RTCMessageInternal::Dtls(DTLSMessage::Raw(packet)) => {
+                    self.ctx.security.check()?;
+                    let record = peer_auth::sctp_record(&packet, self.ctx.dtls_transport.role() == RTCDtlsRole::Client)?;
+                    let native = self.ctx.dtls_transport.native.as_mut().ok_or(Error::ErrDtlsTransportNotStarted)?;
+                    native.write_application_data(&record, msg.now)?;
+                    self.ctx.security.check()?;
+                    drain_native(native, &mut self.ctx.write_outs, msg.now)
+                }
+                RTCMessageInternal::Rtp(packet) => {
+                    self.ctx.security.check()?;
+                    self.ctx.write_outs.push_back(TaggedRTCMessageInternal { now: msg.now, transport: msg.transport, message: RTCMessageInternal::Rtp(packet) });
+                    Ok(())
+                }
+                message => { self.ctx.write_outs.push_back(TaggedRTCMessageInternal { now: msg.now, transport: msg.transport, message }); Ok(()) }
             }
-        } else {
-            // Bypass
-            debug!("Bypass dtls write {:?}", msg.transport.peer_addr);
-            self.ctx.write_outs.push_back(msg);
-        }
-        Ok(())
+        })();
+        if result.is_err() && self.ctx.security.admitted() { self.fail(); }
+        result
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
+        if self.ctx.remote_closed { self.ctx.write_outs.clear(); return None; }
+        if self.drive(Instant::now()).is_err() { self.fail(); return None; }
+        if self.ctx.security.suspended() { self.ctx.write_outs.clear(); return None; }
         self.ctx.write_outs.pop_front()
     }
 
-    fn handle_event(&mut self, evt: RTCEventInternal) -> Result<()> {
-        if let RTCEventInternal::ICESelectedCandidatePairChange = evt {
-            if self.ctx.dtls_transport.dtls_role == RTCDtlsRole::Client {
-                // dtls_endpoint only connect once when acts as DTLSRole::Client
-                if let Some(dtls_handshake_config) =
-                    self.ctx.dtls_transport.dtls_handshake_config.take()
-                {
-                    let dtls_endpoint = self
-                        .ctx
-                        .dtls_transport
-                        .dtls_endpoint
-                        .as_mut()
-                        .ok_or(Error::ErrDtlsTransportNotStarted)?;
-                    dtls_endpoint.connect(
-                        TransportContext::default().peer_addr, // always use default for transport to make DTLS tunneled
-                        dtls_handshake_config,
-                        None,
-                    )?;
-                };
-            }
-        } else {
-            self.ctx.event_outs.push_back(evt);
-        }
+    fn handle_event(&mut self, event: RTCEventInternal) -> Result<()> {
+        if matches!(event, RTCEventInternal::ICESelectedCandidatePairChange) {
+            self.ctx.dtls_transport.select_path(Instant::now())?;
+            if let Err(error) = self.drive(Instant::now()) { self.fail(); return Err(error); }
+        } else { self.ctx.event_outs.push_back(event); }
         Ok(())
     }
-
-    fn poll_event(&mut self) -> Option<Self::Eout> {
-        self.ctx.event_outs.pop_front()
-    }
-
+    fn poll_event(&mut self) -> Option<Self::Eout> { self.ctx.event_outs.pop_front() }
     fn handle_timeout(&mut self, now: Instant) -> Result<()> {
-        let dtls_endpoint = self
-            .ctx
-            .dtls_transport
-            .dtls_endpoint
-            .as_mut()
-            .ok_or(Error::ErrDtlsTransportNotStarted)?;
-
-        let remotes: Vec<SocketAddr> = dtls_endpoint.get_connections_keys().copied().collect();
-        for remote in remotes {
-            let _ = dtls_endpoint.handle_timeout(remote, now);
-        }
-        while let Some(transmit) = dtls_endpoint.poll_transmit() {
-            self.ctx.write_outs.push_back(TaggedRTCMessageInternal {
-                now: transmit.now,
-                transport: transmit.transport,
-                message: RTCMessageInternal::Dtls(DTLSMessage::Raw(transmit.message)),
-            });
-        }
-
-        Ok(())
+        if self.ctx.security.suspended() || self.ctx.remote_closed { return Ok(()); }
+        let result = (|| {
+            if let Some(native) = self.ctx.dtls_transport.native.as_mut() { native.handle_timeout(now)?; }
+            self.drive(now)
+        })();
+        if result.is_err() { self.fail(); }
+        result
     }
-
     fn poll_timeout(&mut self) -> Option<Instant> {
-        if let Some(dtls_endpoint) = self.ctx.dtls_transport.dtls_endpoint.as_ref() {
-            let max_eto = Instant::now() + DEFAULT_TIMEOUT_DURATION;
-            let mut eto = max_eto;
-
-            let remotes = dtls_endpoint.get_connections_keys();
-            for remote in remotes {
-                let _ = dtls_endpoint.poll_timeout(*remote, &mut eto);
-            }
-
-            if eto != max_eto { Some(eto) } else { None }
-        } else {
-            None
-        }
+        if self.ctx.security.suspended() { return None; }
+        let native = self.ctx.dtls_transport.native.as_ref().and_then(NativeConnection::poll_timeout);
+        let proof = self.ctx.exchange.as_ref().and_then(PeerProofExchange::timeout);
+        let authority = self.ctx.security.admitted().then(|| Instant::now() + Duration::from_millis(250));
+        [native, proof, authority].into_iter().flatten().min()
     }
-
     fn close(&mut self) -> Result<()> {
+        self.ctx.security.stop();
+        self.ctx.exchange = None;
+        self.ctx.read_outs.clear(); self.ctx.write_outs.clear(); self.ctx.event_outs.clear();
         self.ctx.dtls_transport.stop()
     }
 }
 
-impl<'a> DtlsHandler<'a> {
-    const DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW: usize = 64;
-    const DEFAULT_SESSION_SRTCP_REPLAY_PROTECTION_WINDOW: usize = 64;
-    pub(crate) fn update_srtp_contexts(
-        state: &State,
-        replay_protection: &ReplayProtection,
-    ) -> Result<(srtp::context::Context, srtp::context::Context)> {
-        let profile = match state.srtp_protection_profile() {
-            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm => ProtectionProfile::AeadAes128Gcm,
-            SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm => ProtectionProfile::AeadAes256Gcm,
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 => {
-                ProtectionProfile::Aes128CmHmacSha1_80
-            }
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32 => {
-                ProtectionProfile::Aes128CmHmacSha1_32
-            }
-            _ => return Err(Error::ErrNoSuchSrtpProfile),
-        };
-
-        let mut srtp_config = srtp::config::Config {
-            profile,
-            ..Default::default()
-        };
-        if replay_protection.srtp != 0 {
-            srtp_config.remote_rtp_options =
-                Some(srtp::option::srtp_replay_protection(replay_protection.srtp));
-        }
-
-        if replay_protection.srtcp != 0 {
-            srtp_config.remote_rtcp_options = Some(srtp::option::srtcp_replay_protection(
-                replay_protection.srtcp,
-            ));
-        }
-
-        srtp_config.extract_session_keys_from_dtls(state, state.is_client())?;
-
-        let local_context = srtp::context::Context::new(
-            &srtp_config.keys.local_master_key,
-            &srtp_config.keys.local_master_salt,
-            srtp_config.profile,
-            srtp_config.local_rtp_options,
-            srtp_config.local_rtcp_options,
-        )?;
-
-        let remote_context = srtp::context::Context::new(
-            &srtp_config.keys.remote_master_key,
-            &srtp_config.keys.remote_master_salt,
-            srtp_config.profile,
-            if srtp_config.remote_rtp_options.is_none() {
-                Some(srtp_replay_protection(
-                    Self::DEFAULT_SESSION_SRTP_REPLAY_PROTECTION_WINDOW,
-                ))
-            } else {
-                srtp_config.remote_rtp_options
-            },
-            if srtp_config.remote_rtcp_options.is_none() {
-                Some(srtcp_replay_protection(
-                    Self::DEFAULT_SESSION_SRTCP_REPLAY_PROTECTION_WINDOW,
-                ))
-            } else {
-                srtp_config.remote_rtcp_options
-            },
-        )?;
-
-        Ok((local_context, remote_context))
-    }
-}

@@ -318,6 +318,15 @@ pub trait Interceptor:
     + Sync
     + 'static
 {
+    /// Erase all data and feedback retained from the retired crypto epoch while
+    /// keeping stream bindings. Stateful extensions must implement this hook.
+    /// A legacy/custom interceptor cannot silently claim rekey safety.
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        Err(shared::error::Error::Other(
+            "interceptor does not support crypto epoch retirement".to_owned(),
+        ))
+    }
+
     /// Wrap this interceptor with another layer.
     ///
     /// The wrapper function receives `self` and returns a new interceptor
@@ -424,3 +433,4 @@ mod derive_tests {
         chain.unbind_remote_stream(&info);
     }
 }
+

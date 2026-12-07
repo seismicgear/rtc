@@ -215,6 +215,19 @@ impl<P> NackGeneratorInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> NackGeneratorInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.write_queue.clear();
+        self.nack_counts.clear();
+        for log in self.receive_logs.values_mut() {
+            *log = ReceiveLog::new(self.size).ok_or_else(|| {
+                Error::Other("invalid retained NACK window".to_owned())
+            })?;
+        }
+        self.eto = Instant::now() + self.interval;
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Track incoming RTP packets
         if let Packet::Rtp(ref rtp_packet) = msg.message
@@ -528,3 +541,4 @@ mod tests {
         assert!(!chain.receive_logs.contains_key(&12345));
     }
 }
+

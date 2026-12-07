@@ -6,10 +6,10 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 //  Channel number:
-//    0x4000 through 0x7FFF: These values are the allowed channel
-//    numbers (16,383 possible values).
+//    0x4000 through 0x4FFF: These values are the allowed channel
+//    numbers (4,096 possible values).
 const MIN_CHANNEL_NUMBER: u16 = 0x4000;
-const MAX_CHANNEL_NUMBER: u16 = 0x7fff;
+const MAX_CHANNEL_NUMBER: u16 = 0x4fff;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) enum BindingState {
@@ -73,8 +73,22 @@ impl BindingManager {
     }
 
     pub(crate) fn create(&mut self, addr: SocketAddr) -> Option<&Binding> {
+        let key = addr.to_string();
+        if self.addr_map.contains_key(&key) {
+            return self.addr_map.get(&key);
+        }
+        // A full channel pool must never overwrite another peer's binding.
+        // Allocation work is bounded by the RFC 8656 channel space.
+        let mut available = None;
+        for _ in MIN_CHANNEL_NUMBER..=MAX_CHANNEL_NUMBER {
+            let candidate = self.assign_channel_number();
+            if !self.chan_map.contains_key(&candidate) {
+                available = Some(candidate);
+                break;
+            }
+        }
         let b = Binding {
-            number: self.assign_channel_number(),
+            number: available?,
             st: BindingState::Idle,
             addr,
             refreshed_at: Instant::now(),
@@ -125,3 +139,4 @@ impl BindingManager {
         self.addr_map.len()
     }
 }
+

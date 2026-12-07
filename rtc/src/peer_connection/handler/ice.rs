@@ -68,6 +68,9 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
         } else if let Some((local, remote)) =
             self.ctx.ice_transport.agent.get_selected_candidate_pair()
         {
+            if msg.transport.local_addr != local.addr() || msg.transport.peer_addr != remote.addr() {
+                return Ok(());
+            }
             // only ICE connection is ready and bypass it
             debug!("bypass ice read {:?}", msg.transport.peer_addr);
 
@@ -206,3 +209,4 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
         self.ctx.ice_transport.agent.close()
     }
 }
+

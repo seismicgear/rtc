@@ -3,6 +3,7 @@ name = "rtc-dtls"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "RTC DTLS in Rust"
 license.workspace = true
 documentation = "https://docs.rs/rtc-dtls"
@@ -33,13 +34,25 @@ x509-parser = "0.16.0"
 der-parser = "9.0.0"
 rcgen.workspace = true
 ring.workspace = true
-rustls = { version = "0.23.27", default-features = false, features = ["std", "ring"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 rkyv = "0.8"
 bytecheck = "0.8"
 subtle = "2.5.0"
 log.workspace = true
 pem = { version = "3.0.3", optional = true }
 chacha20poly1305 = "0.10.1"
+zeroize.workspace = true
+
+[build-dependencies]
+cmake = "=0.1.58"
+serde_json = "=1.0.149"
+sha2 = "=0.10.9"
+
+[target.'cfg(unix)'.build-dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.build-dependencies]
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
 local-sync = "0.1.1"
@@ -53,6 +66,7 @@ futures = "0.3.30"
 
 [features]
 pem = ["dep:pem"]
+legacy-dtls12-migration = []
 
 #[[example]]
 #name = "dtls_chat_server"
@@ -99,3 +113,4 @@ pem = ["dep:pem"]
 #name = "listen_verify"
 #path = "examples/listen/verify/listen_verify.rs"
 #bench = false
+

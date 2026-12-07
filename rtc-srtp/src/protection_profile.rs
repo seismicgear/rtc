@@ -2,12 +2,12 @@
 #[derive(Default, Debug, Clone, Copy)]
 #[repr(u8)]
 pub enum ProtectionProfile {
-    #[default]
     Aes128CmHmacSha1_80 = 0x0001,
     Aes128CmHmacSha1_32 = 0x0002,
     Aes256CmHmacSha1_80 = 0x0003,
     Aes256CmHmacSha1_32 = 0x0004,
     AeadAes128Gcm = 0x0007,
+    #[default]
     AeadAes256Gcm = 0x0008,
 }
 
@@ -70,3 +70,4 @@ impl ProtectionProfile {
         }
     }
 }
+

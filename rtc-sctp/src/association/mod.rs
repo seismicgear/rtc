@@ -157,6 +157,7 @@ pub struct Association {
 
     source_port: u16,
     destination_port: u16,
+    configured_remote_port: Option<u16>,
     my_max_num_inbound_streams: u16,
     my_max_num_outbound_streams: u16,
     my_cookie: Option<ParamStateCookie>,
@@ -246,6 +247,7 @@ impl Default for Association {
 
             source_port: 0,
             destination_port: 0,
+            configured_remote_port: None,
             my_max_num_inbound_streams: 0,
             my_max_num_outbound_streams: 0,
             my_cookie: None,
@@ -322,10 +324,12 @@ impl Association {
         // config.rs to get max_payload_size from INITIAL_MTU.
         let mtu = max_payload_size + COMMON_HEADER_SIZE + DATA_CHUNK_HEADER_SIZE;
 
-        // RFC 4690 Sec 7.2.1
+        // RFC 4960 Sec 7.2.1
         // The initial cwnd before DATA transmission or after a sufficiently
         // long idle period MUST be set to min(4*MTU, max (2*MTU, 4380bytes)).
-        let cwnd = (2 * mtu).clamp(4380, 4 * mtu);
+        // The explicit min/max also supports protected transports with PMTU
+        // below 1095 while retaining the existing conservative initial window.
+        let cwnd = (2 * mtu).max(4380).min(4 * mtu);
         let mut tsn = random::<u32>();
         if tsn == 0 {
             tsn += 1;
@@ -348,6 +352,9 @@ impl Association {
             remote_addr,
             local_addr,
             transport_protocol: protocol,
+            source_port: config.sctp_port(),
+            destination_port: config.remote_sctp_port().unwrap_or(5000),
+            configured_remote_port: config.remote_sctp_port(),
 
             my_verification_tag: local_aid,
             my_next_tsn: tsn,
@@ -756,9 +763,6 @@ impl Association {
         if let Some(stored_init) = &self.stored_init {
             debug!("[{}] sending INIT", self.side);
 
-            self.source_port = 5000; // Spec??
-            self.destination_port = 5000; // Spec??
-
             let outbound = Packet {
                 common_header: CommonHeader {
                     source_port: self.source_port,
@@ -802,6 +806,12 @@ impl Association {
 
     /// handle_inbound parses incoming raw packets
     fn handle_inbound(&mut self, p: Packet, now: Instant) -> Result<()> {
+        if self.configured_remote_port.is_some_and(|remote_port|
+            p.common_header.source_port != remote_port
+                || p.common_header.destination_port != self.source_port)
+        {
+            return Err(Error::Other("SCTP ports differ from the negotiated transport".into()));
+        }
         if let Err(err) = p.check_packet() {
             warn!("[{}] failed validating packet {}", self.side, err);
             return Ok(());
@@ -1179,12 +1189,33 @@ impl Association {
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
         let mut stream_handle_data = false;
         if can_push {
+            // Payload-byte limits also need a metadata bound for adversarial
+            // one-byte fragments. Normal full-size protected messages remain
+            // representable throughout the supported 16 MiB profile.
+            let fragments = self.streams.values().fold(0usize, |count, stream|
+                count.saturating_add(stream.reassembly_queue.fragment_count())
+            );
+            if d.user_data.is_empty() || fragments >= 65_536 {
+                return Err(Error::Other("SCTP fragment custody bound exceeded".into()));
+            }
             if self.get_or_create_stream(d.stream_identifier).is_some() {
-                if self.get_my_receiver_window_credit() > 0 {
+                if let Some(stream) = self.streams.get(&d.stream_identifier) {
+                    stream.reassembly_queue.validate_chunk(d, self.max_message_size as usize)?;
+                }
+                // Permit a missing fragment to complete a full receive window,
+                // with at most one additional negotiated message in reserve.
+                // This keeps hole filling bounded without deadlocking reliable
+                // ordered delivery at the advertised receive-window boundary.
+                let receive_ceiling = (self.max_receive_buffer_size as usize)
+                    .checked_add(self.max_message_size as usize)
+                    .ok_or_else(|| Error::Other("SCTP receive budget overflow".into()))?;
+                let fits_budget = self.buffered_payload_bytes().checked_add(d.user_data.len())
+                    .is_some_and(|bytes| bytes <= receive_ceiling);
+                if fits_budget && self.get_my_receiver_window_credit() > 0 {
                     // Pass the new chunk to stream level as soon as it arrives
                     self.payload_queue.push(d.clone(), self.peer_last_tsn);
                     stream_handle_data = true;
-                } else {
+                } else if fits_budget {
                     // Receive buffer is full
                     if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
                         if sna32lt(d.tsn, *last_tsn) {
@@ -1997,13 +2028,16 @@ impl Association {
         }
     }
 
-    pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
-        let mut bytes_queued = 0;
-        for s in self.streams.values() {
-            bytes_queued += s.get_num_bytes_in_reassembly_queue() as u32;
-        }
+    fn buffered_payload_bytes(&self) -> usize {
+        self.streams.values().fold(0usize, |bytes, stream|
+            bytes.saturating_add(stream.get_num_bytes_in_reassembly_queue())
+        )
+    }
 
-        self.max_receive_buffer_size.saturating_sub(bytes_queued)
+    pub(crate) fn get_my_receiver_window_credit(&self) -> u32 {
+        self.max_receive_buffer_size.saturating_sub(
+            u32::try_from(self.buffered_payload_bytes()).unwrap_or(u32::MAX)
+        )
     }
 
     /// gather_outbound gathers outgoing packets. The returned bool value set to
@@ -2182,7 +2216,8 @@ impl Association {
                     //      of cwnd and SHOULD NOT delay retransmission for this single
                     //		packet.
 
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+                    let data_chunk_size =
+                        DATA_CHUNK_HEADER_SIZE + ((c.user_data.len() as u32 + 3) & !3);
                     if self.mtu < fast_retrans_size + data_chunk_size {
                         break;
                     }
@@ -2254,6 +2289,7 @@ impl Association {
                 self.cumulative_tsn_ack_point,
             ) {
                 let fwd_tsn = self.create_forward_tsn();
+                self.advanced_peer_tsn_ack_point = fwd_tsn.new_cumulative_tsn;
                 if let Ok(raw) = self.create_packet(vec![Box::new(fwd_tsn)]).marshal() {
                     raw_packets.push(raw);
                 } else {
@@ -2401,6 +2437,14 @@ impl Association {
                 );
 
                 if data_len == 0 {
+                    // RFC 6525 permits one request in flight. Keep subsequent
+                    // reset requests queued, and fit the stream list plus its
+                    // 32-bit padding into this association's actual PMTU.
+                    let reset_capacity = self.mtu.saturating_sub(COMMON_HEADER_SIZE + 4 + 16)
+                        as usize / 4 * 2;
+                    if !self.reconfigs.is_empty() || sis_to_reset.len() >= reset_capacity {
+                        break;
+                    }
                     sis_to_reset.push(stream_identifier);
                     if self
                         .pending_queue
@@ -2435,6 +2479,11 @@ impl Association {
             if chunks.is_empty() && self.inflight_queue.is_empty() {
                 // Send zero window probe
                 if let Some(c) = self.pending_queue.peek() {
+                    // An empty queued chunk is an internal stream-reset
+                    // request, never a DATA probe on the wire.
+                    if c.user_data.is_empty() {
+                        return (chunks, sis_to_reset);
+                    }
                     let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);
 
                     if let Some(chunk) = self.move_pending_data_chunk_to_inflight_queue(
@@ -2465,13 +2514,14 @@ impl Association {
             //   single packet.  Furthermore, DATA chunks being retransmitted MAY be
             //   bundled with new DATA chunks, as long as the resulting packet size
             //   does not exceed the path MTU.
-            if bytes_in_packet + c.user_data.len() as u32 > self.mtu {
+            let chunk_size = DATA_CHUNK_HEADER_SIZE + ((c.user_data.len() as u32 + 3) & !3);
+            if bytes_in_packet + chunk_size > self.mtu && !chunks_to_send.is_empty() {
                 packets.push(self.create_packet(chunks_to_send));
                 chunks_to_send = vec![];
                 bytes_in_packet = COMMON_HEADER_SIZE;
             }
 
-            bytes_in_packet += DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+            bytes_in_packet += chunk_size;
             chunks_to_send.push(Box::new(c));
         }
 
@@ -2549,11 +2599,18 @@ impl Association {
     }
 
     fn create_selective_ack_chunk(&mut self) -> ChunkSelectiveAck {
+        // RFC 9260 allows omission of the highest Gap Ack Blocks when the
+        // complete report would exceed PMTU. Duplicate TSNs use remaining room.
+        let entries = self.mtu.saturating_sub(COMMON_HEADER_SIZE + 16) as usize / 4;
+        let mut gap_ack_blocks = self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn);
+        gap_ack_blocks.truncate(entries);
+        let mut duplicate_tsn = self.payload_queue.pop_duplicates();
+        duplicate_tsn.truncate(entries.saturating_sub(gap_ack_blocks.len()));
         ChunkSelectiveAck {
             cumulative_tsn_ack: self.peer_last_tsn,
             advertised_receiver_window_credit: self.get_my_receiver_window_credit(),
-            gap_ack_blocks: self.payload_queue.get_gap_ack_blocks(self.peer_last_tsn),
-            duplicate_tsn: self.payload_queue.pop_duplicates(),
+            gap_ack_blocks,
+            duplicate_tsn,
         }
     }
 
@@ -2562,26 +2619,35 @@ impl Association {
     fn create_forward_tsn(&self) -> ChunkForwardTsn {
         // RFC 3758 Sec 3.5 C4
         let mut stream_map: HashMap<u16, u16> = HashMap::new(); // to report only once per SI
-        let mut i = self.cumulative_tsn_ack_point + 1;
+        let max_streams = self.mtu.saturating_sub(COMMON_HEADER_SIZE + 8) as usize / 4;
+        let mut new_cumulative_tsn = self.cumulative_tsn_ack_point;
+        let mut i = self.cumulative_tsn_ack_point.wrapping_add(1);
         while sna32lte(i, self.advanced_peer_tsn_ack_point) {
             if let Some(c) = self.inflight_queue.get(i) {
-                if let Some(ssn) = stream_map.get(&c.stream_identifier) {
-                    if sna16lt(*ssn, c.stream_sequence_number) {
-                        // to report only once with greatest SSN
+                if !c.unordered {
+                    if let Some(ssn) = stream_map.get(&c.stream_identifier) {
+                        if sna16lt(*ssn, c.stream_sequence_number) {
+                            stream_map.insert(c.stream_identifier, c.stream_sequence_number);
+                        }
+                    } else {
+                        if stream_map.len() == max_streams {
+                            // C4: lower the advancement to the last TSN whose
+                            // complete stream/SSN report fits one packet.
+                            break;
+                        }
                         stream_map.insert(c.stream_identifier, c.stream_sequence_number);
                     }
-                } else {
-                    stream_map.insert(c.stream_identifier, c.stream_sequence_number);
                 }
             } else {
                 break;
             }
 
-            i += 1;
+            new_cumulative_tsn = i;
+            i = i.wrapping_add(1);
         }
 
         let mut fwd_tsn = ChunkForwardTsn {
-            new_cumulative_tsn: self.advanced_peer_tsn_ack_point,
+            new_cumulative_tsn,
             streams: vec![],
         };
 
@@ -2869,3 +2935,4 @@ impl Association {
             .is_none()
     }
 }
+

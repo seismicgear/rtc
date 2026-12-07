@@ -24,6 +24,15 @@ pub(crate) struct SenderStream {
 }
 
 impl SenderStream {
+    pub(crate) fn retire_epoch(&mut self) {
+        self.started = false;
+        self.last_rtp_sn = 0;
+        self.last_rtp_time_rtp = 0;
+        self.last_rtp_time_time = Instant::now();
+        self.time_baseline = SystemInstant::now();
+        self.counters = Counters::default();
+    }
+
     pub(crate) fn new(ssrc: u32, clock_rate: u32, use_latest_packet: bool) -> Self {
         SenderStream {
             ssrc,
@@ -306,3 +315,4 @@ mod tests {
         assert_eq!(counters.octet_count(), 0);
     }
 }
+

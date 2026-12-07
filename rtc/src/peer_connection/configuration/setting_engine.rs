@@ -1109,6 +1109,14 @@ impl SettingEngine {
         self.sctp_max_message_size = max_message_size;
     }
 
+    /// Protected SCTP wire budget, retaining the configured application limit.
+    /// Admission calls this before gathering or sending any credentials.
+    pub(crate) fn sctp_protected_wire_limit(&self) -> Result<u32> {
+        crate::peer_connection::transport::sctp::protected_wire_limit(
+            self.sctp_max_message_size.as_usize(),
+        )
+    }
+
     /// Controls whether to ignore RID pause signals for receiving transceivers.
     ///
     /// RID (RTP Stream Identifier) can signal pause/resume for individual streams
@@ -1133,3 +1141,4 @@ impl SettingEngine {
         self.write_ssrc_attributes_for_simulcast = write_ssrc_attributes_for_simulcast;
     }
 }
+

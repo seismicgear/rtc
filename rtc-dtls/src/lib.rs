@@ -8,16 +8,23 @@ pub mod cipher_suite;
 pub mod client_certificate_type;
 pub mod compression_methods;
 pub mod config;
+#[cfg(feature = "legacy-dtls12-migration")]
 pub mod conn;
+#[cfg(not(feature = "legacy-dtls12-migration"))]
+pub(crate) mod conn;
 pub mod content;
 pub mod crypto;
 pub mod curve;
+#[cfg(feature = "legacy-dtls12-migration")]
 pub mod endpoint;
+#[cfg(not(feature = "legacy-dtls12-migration"))]
+pub(crate) mod endpoint;
 pub mod extension;
 pub mod flight;
 pub mod fragment_buffer;
 pub mod handshake;
 pub mod handshaker;
+pub mod native;
 pub mod prf;
 pub mod record_layer;
 pub mod signature_hash_algorithm;
@@ -53,3 +60,4 @@ pub(crate) fn find_matching_cipher_suite(
     }
     Err(())
 }
+

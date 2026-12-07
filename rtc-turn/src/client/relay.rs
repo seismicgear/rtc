@@ -24,6 +24,8 @@ const PERM_REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 // The Permission Lifetime MUST be 300 seconds (= 5 minutes).
 const PERM_LIFETIME: Duration = Duration::from_secs(300);
 const MAX_RETRY_ATTEMPTS: u16 = 3;
+const MAX_PERMISSIONS: usize = 4096;
+const MAX_PERMISSION_BATCH: usize = 128;
 
 // RelayState is a set of params use by Relay
 pub(crate) struct RelayState {
@@ -76,7 +78,11 @@ pub struct Relay<'a> {
 
 impl Relay<'_> {
     pub fn create_permission(&mut self, peer_addr: SocketAddr) -> Result<Option<TransactionId>> {
+        self.client.check_transport()?;
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+            if !relay.perm_map.contains_key(&peer_addr) && relay.perm_map.len() >= MAX_PERMISSIONS {
+                return Err(Error::Other("TURN permission limit exceeded".to_owned()));
+            }
             relay
                 .perm_map
                 .entry(peer_addr)
@@ -138,6 +144,10 @@ impl Relay<'_> {
     }
 
     pub fn send_to(&mut self, p: &[u8], peer_addr: SocketAddr) -> Result<()> {
+        self.client.check_transport()?;
+        if p.len() > u16::MAX as usize {
+            return Err(Error::ErrBadChannelDataLength);
+        }
         // check if we have a permission for the destination IP addr
         let result = if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
             if let Some(perm) = relay.perm_map.get_mut(&peer_addr) {
@@ -173,7 +183,7 @@ impl Relay<'_> {
                     self.client
                         .binding_mgr
                         .create(peer_addr)
-                        .ok_or_else(|| Error::Other("Addr not found".to_owned()))?
+                        .ok_or_else(|| Error::Other("TURN channel space exhausted".to_owned()))?
                 };
                 (b.state(), b.refreshed_at(), b.number, b.addr)
             };
@@ -207,7 +217,7 @@ impl Relay<'_> {
 
                 // indication has no transaction (fire-and-forget)
                 self.client
-                    .write_to(&msg.raw, self.client.turn_server_addr()?);
+                    .write_to(&msg.raw, self.client.turn_server_addr()?)?;
                 return Ok(());
             }
 
@@ -243,6 +253,9 @@ impl Relay<'_> {
         peer_addrs: &[SocketAddr],
         peer_addr_opt: Option<SocketAddr>,
     ) -> Result<TransactionId> {
+        if peer_addrs.len() > MAX_PERMISSION_BATCH {
+            return Err(Error::Other("TURN permission batch limit exceeded".to_owned()));
+        }
         let (username, realm) = (self.client.username(), self.client.realm());
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
             let msg = {
@@ -269,11 +282,11 @@ impl Relay<'_> {
                 msg
             };
 
-            Ok(self.client.perform_transaction(
+            self.client.perform_transaction(
                 &msg,
                 self.client.turn_server_addr()?,
                 TransactionType::CreatePermissionRequest(self.relayed_addr, peer_addr_opt),
-            ))
+            )
         } else {
             Err(Error::ErrConnClosed)
         }
@@ -339,7 +352,7 @@ impl Relay<'_> {
                 &msg,
                 self.client.turn_server_addr()?,
                 TransactionType::RefreshRequest(self.relayed_addr),
-            );
+            )?;
 
             Ok(())
         } else {
@@ -384,7 +397,9 @@ impl Relay<'_> {
                 debug!("no permission to refresh");
                 return Ok(());
             }
-            let _ = self.create_permissions(&addrs, None)?;
+            for batch in addrs.chunks(MAX_PERMISSION_BATCH) {
+                self.create_permissions(batch, None)?;
+            }
             Ok(())
         } else {
             Err(Error::ErrConnClosed)
@@ -426,7 +441,7 @@ impl Relay<'_> {
             &msg,
             turn_server_addr,
             TransactionType::ChannelBindRequest(relayed_addr, bind_addr),
-        );
+        )?;
 
         Ok(())
     }
@@ -483,8 +498,9 @@ impl Relay<'_> {
         ch_data.encode();
 
         self.client
-            .write_to(&ch_data.raw, self.client.turn_server_addr()?);
+            .write_to(&ch_data.raw, self.client.turn_server_addr()?)?;
 
         Ok(())
     }
 }
+

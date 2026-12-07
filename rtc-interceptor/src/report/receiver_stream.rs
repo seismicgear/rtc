@@ -25,6 +25,20 @@ pub(crate) struct ReceiverStream {
 }
 
 impl ReceiverStream {
+    pub(crate) fn retire_epoch(&mut self) {
+        self.packets.fill(0);
+        self.started = false;
+        self.seq_num_cycles = 0;
+        self.last_seq_num = 0;
+        self.last_report_seq_num = 0;
+        self.last_rtp_time_rtp = 0;
+        self.last_rtp_time_time = Instant::now();
+        self.jitter = 0.0;
+        self.last_sender_report = 0;
+        self.last_sender_report_time = None;
+        self.total_lost = 0;
+    }
+
     pub(crate) fn new(ssrc: u32, clock_rate: u32) -> Self {
         const DEFAULT_SIZE: usize = 128;
         Self {
@@ -477,3 +491,4 @@ mod tests {
         assert_eq!(rr.reports[0].total_lost, 0xFFFFFF);
     }
 }
+

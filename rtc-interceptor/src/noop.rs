@@ -96,6 +96,12 @@ impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for NoopInterceptor {
 }
 
 impl Interceptor for NoopInterceptor {
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.read_queue.clear();
+        self.write_queue.clear();
+        Ok(())
+    }
+
     fn bind_local_stream(&mut self, _info: &StreamInfo) {}
     fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
     fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
@@ -161,3 +167,4 @@ mod tests {
         assert!(noop.poll_write().is_none());
     }
 }
+

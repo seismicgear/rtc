@@ -9,6 +9,7 @@ use shared::error::*;
 
 use ring::hmac;
 use std::fmt;
+use zeroize::{Zeroize, Zeroizing};
 
 // separator for credentials.
 pub(crate) const CREDENTIALS_SEP: &str = ":";
@@ -29,7 +30,13 @@ fn new_hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
 
 impl fmt::Display for MessageIntegrity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "KEY: 0x{:x?}", self.0)
+        f.write_str("MESSAGE-INTEGRITY [redacted]")
+    }
+}
+
+impl Drop for MessageIntegrity {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -67,7 +74,10 @@ impl MessageIntegrity {
     // new_long_term_integrity returns new MessageIntegrity with key for long-term
     // credentials. Password, username, and realm must be SASL-prepared.
     pub fn new_long_term_integrity(username: String, realm: String, password: String) -> Self {
-        let s = [username, realm, password].join(CREDENTIALS_SEP);
+        let username = Zeroizing::new(username);
+        let realm = Zeroizing::new(realm);
+        let password = Zeroizing::new(password);
+        let s = Zeroizing::new([username.as_str(), realm.as_str(), password.as_str()].join(CREDENTIALS_SEP));
 
         let mut h = Md5::new();
         h.update(s.as_bytes());
@@ -78,6 +88,7 @@ impl MessageIntegrity {
     // new_short_term_integrity returns new MessageIntegrity with key for short-term
     // credentials. Password must be SASL-prepared.
     pub fn new_short_term_integrity(password: String) -> Self {
+        let password = Zeroizing::new(password);
         MessageIntegrity(password.as_bytes().to_vec())
     }
 

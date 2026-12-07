@@ -175,6 +175,16 @@ impl<P> NackResponderInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> NackResponderInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.write_queue.clear();
+        for stream in self.streams.values_mut() {
+            stream.send_buffer.retire_epoch();
+            stream.rtx_sequence_number = 0;
+        }
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         // Process NACK packets
         if let Packet::Rtcp(ref rtcp_packets) = msg.message {
@@ -580,3 +590,4 @@ mod tests {
         assert!(chain.poll_write().is_none());
     }
 }
+

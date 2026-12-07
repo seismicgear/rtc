@@ -13,6 +13,8 @@ use stun::textattrs::TextAttribute;
 
 const MAX_RTX_INTERVAL_IN_MS: u64 = 1600;
 const MAX_RTX_COUNT: u16 = 7; // total 7 requests (Rc)
+const MAX_PENDING_TRANSACTIONS: usize = 1024;
+const RELIABLE_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub(crate) enum TransactionType {
     BindingRequest,
@@ -60,7 +62,11 @@ impl Transaction {
             transport_protocol: config.transport_protocol,
             n_rtx: 0,
             interval: config.interval,
-            timeout: Instant::now().add(Duration::from_millis(config.interval)),
+            timeout: Instant::now().add(if config.transport_protocol == TransportProtocol::TCP {
+                RELIABLE_TRANSACTION_TIMEOUT
+            } else {
+                Duration::from_millis(config.interval)
+            }),
             transmits: VecDeque::new(),
         }
     }
@@ -74,6 +80,12 @@ impl Transaction {
     }
 
     pub(crate) fn handle_timeout(&mut self, now: Instant) {
+        // The reliable TLS stream owns retransmission. A TURN transaction only
+        // expires here; replaying its records would amplify stalled streams.
+        if self.transport_protocol == TransportProtocol::TCP {
+            if self.timeout <= now { self.n_rtx = MAX_RTX_COUNT; }
+            return;
+        }
         if self.retries() < MAX_RTX_COUNT && self.timeout <= now {
             self.n_rtx += 1;
             self.interval *= 2;
@@ -165,12 +177,11 @@ impl TransactionMap {
     }
 
     pub(crate) fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {
+        if let Some(transmit) = self.transmits.pop_front() { return Some(transmit); }
         for tr in self.tr_map.values_mut() {
-            while let Some(transmit) = tr.poll_transmit() {
-                self.transmits.push_back(transmit);
-            }
+            if let Some(transmit) = tr.poll_transmit() { return Some(transmit); }
         }
-        self.transmits.pop_front()
+        None
     }
 
     pub(crate) fn poll_event(&mut self) -> Option<Event> {
@@ -179,6 +190,9 @@ impl TransactionMap {
 
     // Insert inserts a trasaction to the map
     pub(crate) fn insert(&mut self, tid: TransactionId, tr: Transaction) -> bool {
+        if self.tr_map.contains_key(&tid) || self.tr_map.len() + self.events.len() >= MAX_PENDING_TRANSACTIONS {
+            return false;
+        }
         self.tr_map.insert(tid, tr);
         true
     }
@@ -200,6 +214,8 @@ impl TransactionMap {
     // close_and_delete_all closes and deletes all transactions
     pub(crate) fn delete_all(&mut self) {
         self.tr_map.clear();
+        self.transmits.clear();
+        self.events.clear();
     }
 
     // Size returns the length of the transaction map

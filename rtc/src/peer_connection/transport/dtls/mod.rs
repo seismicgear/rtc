@@ -1,18 +1,15 @@
 use crate::peer_connection::certificate::RTCCertificate;
 use crate::peer_connection::configuration::setting_engine::ReplayProtection;
 use crate::peer_connection::transport::dtls::parameters::DTLSParameters;
+use crate::peer_connection::transport::dtls::fingerprint::RTCDtlsFingerprint;
 use crate::peer_connection::transport::dtls::role::{DEFAULT_DTLS_ROLE_ANSWER, RTCDtlsRole};
 use crate::peer_connection::transport::dtls::state::RTCDtlsTransportState;
 use crate::peer_connection::transport::ice::role::RTCIceRole;
-use dtls::config::{ClientAuthType, VerifyPeerCertificateFn};
 use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+use dtls::native::{NativeConnection, NativeIdentity, NativeRole};
 use rcgen::KeyPair;
-use rustls::pki_types::CertificateDer;
-use sha2::{Digest, Sha256};
 use shared::error::{Error, Result};
-use shared::{TransportContext, TransportProtocol};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 pub(crate) mod fingerprint;
 pub(crate) mod parameters;
@@ -20,32 +17,37 @@ pub(crate) mod role;
 pub(crate) mod state;
 
 pub(crate) fn default_srtp_protection_profiles() -> Vec<SrtpProtectionProfile> {
-    vec![
-        SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
-        SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
-        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
-        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
-    ]
+    vec![SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm]
 }
 
-/// DTLSTransport allows an application access to information about the DTLS
-/// transport over which RTP and RTCP packets are sent and received by
-/// RTPSender and RTPReceiver, as well other data such as SCTP packets sent
-/// and received by data channels.
+pub(crate) fn fingerprint_sha256(fingerprint: &RTCDtlsFingerprint) -> Result<[u8; 32]> {
+    if fingerprint.algorithm != "sha-256" || fingerprint.value.len() != 95 {
+        return Err(Error::ErrUnsupportedFingerprintAlgorithm);
+    }
+    let mut digest = [0u8; 32];
+    let mut count = 0;
+    for (index, octet) in fingerprint.value.split(':').enumerate() {
+        if index >= digest.len() || octet.len() != 2 { return Err(Error::ErrNoMatchingCertificateFingerprint); }
+        digest[index] = u8::from_str_radix(octet, 16).map_err(|_| Error::ErrNoMatchingCertificateFingerprint)?;
+        count += 1;
+    }
+    if count != digest.len() { return Err(Error::ErrNoMatchingCertificateFingerprint); }
+    Ok(digest)
+}
+
 #[derive(Default)]
 pub(crate) struct RTCDtlsTransport {
     pub(crate) dtls_role: RTCDtlsRole,
-    pub(crate) dtls_handshake_config: Option<Arc<::dtls::config::HandshakeConfig>>,
-    pub(crate) dtls_endpoint: Option<::dtls::endpoint::Endpoint>,
-
+    pub(crate) native: Option<NativeConnection>,
     pub(crate) state: RTCDtlsTransportState,
     pub(crate) certificates: Vec<RTCCertificate>,
-
-    // From SettingEngine
     pub(crate) answering_dtls_role: RTCDtlsRole,
-    pub(crate) srtp_protection_profiles: Vec<SrtpProtectionProfile>,
-    pub(crate) allow_insecure_verification_algorithm: bool,
     pub(crate) replay_protection: ReplayProtection,
+    identity: Option<NativeIdentity>,
+    expected_peer: Option<[u8; 32]>,
+    path_selected: bool,
+    suspended: bool,
+    terminal: bool,
 }
 
 impl RTCDtlsTransport {
@@ -56,155 +58,118 @@ impl RTCDtlsTransport {
         allow_insecure_verification_algorithm: bool,
         replay_protection: ReplayProtection,
     ) -> Result<Self> {
-        if !certificates.is_empty() {
-            let now = SystemTime::now();
-            for cert in &certificates {
-                cert.expires
-                    .duration_since(now)
-                    .map_err(|_| Error::ErrCertificateExpired)?;
-            }
-        } else {
-            let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-            let cert = RTCCertificate::from_key_pair(kp)?;
-            certificates = vec![cert];
-        };
-
+        if allow_insecure_verification_algorithm || srtp_protection_profiles.iter()
+            .any(|profile| *profile != SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm) {
+            return Err(Error::Other("native DTLS requires authenticated AES-256-GCM SRTP".to_owned()));
+        }
+        if certificates.is_empty() {
+            certificates.push(RTCCertificate::from_key_pair(KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?)?);
+        }
+        let now = SystemTime::now();
+        for certificate in &certificates {
+            certificate.expires.duration_since(now).map_err(|_| Error::ErrCertificateExpired)?;
+        }
+        let certificate = &certificates[0].dtls_certificate;
+        let chain: Vec<Vec<u8>> = certificate.certificate.iter().map(|der| der.as_ref().to_vec()).collect();
+        let identity = NativeIdentity::from_der(&chain, &certificate.private_key.serialized_der)?;
         Ok(Self {
-            dtls_role: RTCDtlsRole::Auto,
-            dtls_handshake_config: None,
-            dtls_endpoint: None,
-            state: RTCDtlsTransportState::New,
-            certificates,
-
-            answering_dtls_role,
-            srtp_protection_profiles,
-            allow_insecure_verification_algorithm,
-            replay_protection,
+            dtls_role: RTCDtlsRole::Auto, native: None, state: RTCDtlsTransportState::New,
+            certificates, answering_dtls_role, replay_protection, identity: Some(identity),
+            expected_peer: None, path_selected: false, suspended: false, terminal: false,
         })
     }
 
-    pub(crate) fn state_change(&mut self, state: RTCDtlsTransportState) {
-        self.state = state;
-    }
+    pub(crate) fn state_change(&mut self, state: RTCDtlsTransportState) { self.state = state; }
 
-    fn derive_role(&self, ice_role: RTCIceRole, remote_dtls_role: RTCDtlsRole) -> RTCDtlsRole {
-        // If remote has an explicit role use the inverse
-        match remote_dtls_role {
+    fn derive_role(&self, ice_role: RTCIceRole, remote_role: RTCDtlsRole) -> RTCDtlsRole {
+        match remote_role {
             RTCDtlsRole::Client => return RTCDtlsRole::Server,
             RTCDtlsRole::Server => return RTCDtlsRole::Client,
             _ => {}
-        };
-
-        // If SettingEngine has an explicit role
+        }
         match self.answering_dtls_role {
             RTCDtlsRole::Server => return RTCDtlsRole::Server,
             RTCDtlsRole::Client => return RTCDtlsRole::Client,
             _ => {}
-        };
-
-        // Remote was auto and no explicit role was configured via SettingEngine
-        if ice_role == RTCIceRole::Controlling {
-            return RTCDtlsRole::Server;
         }
-
-        DEFAULT_DTLS_ROLE_ANSWER
+        if ice_role == RTCIceRole::Controlling { RTCDtlsRole::Server } else { DEFAULT_DTLS_ROLE_ANSWER }
     }
 
-    pub(crate) fn prepare_transport(
-        &mut self,
-        ice_role: RTCIceRole,
-        remote_dtls_parameters: DTLSParameters,
-    ) -> Result<Arc<::dtls::config::HandshakeConfig>> {
-        if self.state != RTCDtlsTransportState::New {
+    pub(crate) fn role(&self) -> RTCDtlsRole { self.dtls_role }
+
+    pub(crate) fn validate_peer_parameters(&self, parameters: &DTLSParameters) -> Result<[u8; 32]> {
+        let mut expected = None;
+        for fingerprint in &parameters.fingerprints {
+            let digest = fingerprint_sha256(fingerprint)?;
+            if expected.is_some_and(|previous| previous != digest) {
+                return Err(Error::ErrNoMatchingCertificateFingerprint);
+            }
+            expected = Some(digest);
+        }
+        let expected = expected.ok_or(Error::ErrNoMatchingCertificateFingerprint)?;
+        if self.expected_peer.is_some_and(|previous| previous != expected) {
+            return Err(Error::Other("the enrolled DTLS certificate cannot change on an existing transport".to_owned()));
+        }
+        if matches!((self.dtls_role, parameters.role),
+            (RTCDtlsRole::Client, RTCDtlsRole::Client) | (RTCDtlsRole::Server, RTCDtlsRole::Server)) {
+            return Err(Error::Other("the established DTLS role cannot change during renegotiation".to_owned()));
+        }
+        Ok(expected)
+    }
+
+    pub(crate) fn start(&mut self, ice_role: RTCIceRole, parameters: DTLSParameters) -> Result<()> {
+        if self.terminal || self.suspended || self.state != RTCDtlsTransportState::New {
             return Err(Error::ErrInvalidDTLSStart);
         }
+        let expected = self.validate_peer_parameters(&parameters)?;
+        self.expected_peer = Some(expected);
+        self.dtls_role = self.derive_role(ice_role, parameters.role);
+        self.state = RTCDtlsTransportState::Connecting;
+        if self.path_selected { self.begin_native(Instant::now())?; }
+        Ok(())
+    }
 
-        self.dtls_role = self.derive_role(ice_role, remote_dtls_parameters.role);
+    pub(crate) fn select_path(&mut self, now: Instant) -> Result<()> {
+        self.path_selected = true;
+        if self.expected_peer.is_some() && !self.suspended && !self.terminal { self.begin_native(now)?; }
+        Ok(())
+    }
 
-        let remote_fingerprints = remote_dtls_parameters.fingerprints;
-        let verify_peer_certificate: VerifyPeerCertificateFn = Arc::new(
-            move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| -> Result<()> {
-                if certs.is_empty() {
-                    return Err(Error::ErrNonCertificate);
-                }
-
-                for fp in &remote_fingerprints {
-                    if fp.algorithm != "sha-256" {
-                        return Err(Error::ErrUnsupportedFingerprintAlgorithm);
-                    }
-
-                    let mut h = Sha256::new();
-                    h.update(&certs[0]);
-                    let hashed = h.finalize();
-                    let values: Vec<String> = hashed.iter().map(|x| format! {"{x:02x}"}).collect();
-                    let remote_value = values.join(":").to_lowercase();
-
-                    if remote_value == fp.value.to_lowercase() {
-                        return Ok(());
-                    }
-                }
-
-                Err(Error::ErrNoMatchingCertificateFingerprint)
-            },
-        );
-
-        let certificate = if let Some(cert) = self.certificates.first() {
-            cert.dtls_certificate.clone()
-        } else {
-            return Err(Error::ErrNonCertificate);
+    pub(crate) fn begin_native(&mut self, now: Instant) -> Result<()> {
+        if self.terminal || self.suspended { return Err(Error::ErrConnectionClosed); }
+        if self.native.is_some() { return Ok(()); }
+        let role = match self.dtls_role {
+            RTCDtlsRole::Client => NativeRole::Client,
+            RTCDtlsRole::Server => NativeRole::Server,
+            _ => return Err(Error::ErrInvalidDTLSStart),
         };
-        self.state_change(RTCDtlsTransportState::Connecting);
-
-        Ok(Arc::new(
-            ::dtls::config::ConfigBuilder::default()
-                .with_certificates(vec![certificate])
-                .with_srtp_protection_profiles(if !self.srtp_protection_profiles.is_empty() {
-                    self.srtp_protection_profiles.clone()
-                } else {
-                    default_srtp_protection_profiles()
-                })
-                .with_client_auth(ClientAuthType::RequireAnyClientCert)
-                .with_insecure_skip_verify(true)
-                .with_insecure_verification(self.allow_insecure_verification_algorithm)
-                .with_verify_peer_certificate(Some(verify_peer_certificate))
-                .with_extended_master_secret(::dtls::config::ExtendedMasterSecretType::Require)
-                .with_replay_protection_window(self.replay_protection.dtls)
-                .build(self.dtls_role == RTCDtlsRole::Client, None)?,
-        ))
+        let identity = self.identity.as_ref().ok_or(Error::ErrNonCertificate)?;
+        let fingerprint = self.expected_peer.ok_or(Error::ErrNoMatchingCertificateFingerprint)?;
+        self.native = Some(NativeConnection::new(identity, role, fingerprint, now)?);
+        Ok(())
     }
 
-    pub(crate) fn role(&self) -> RTCDtlsRole {
-        self.dtls_role
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = true;
+        self.native = None;
+        if !self.terminal { self.state = RTCDtlsTransportState::Connecting; }
     }
 
-    pub(crate) fn start(
-        &mut self,
-        local_ice_role: RTCIceRole,
-        remote_dtls_parameters: DTLSParameters,
-    ) -> Result<()> {
-        let dtls_handshake_config =
-            self.prepare_transport(local_ice_role, remote_dtls_parameters)?;
-
-        if self.dtls_role == RTCDtlsRole::Client {
-            self.dtls_endpoint = Some(::dtls::endpoint::Endpoint::new(
-                TransportContext::default().local_addr, // local_addr doesn't matter
-                TransportProtocol::UDP,                 // TransportProtocol doesn't matter
-                None,
-            ));
-            self.dtls_handshake_config = Some(dtls_handshake_config);
-        } else {
-            self.dtls_endpoint = Some(::dtls::endpoint::Endpoint::new(
-                TransportContext::default().local_addr, // local_addr doesn't matter
-                TransportProtocol::UDP,                 // TransportProtocol doesn't matter
-                Some(dtls_handshake_config),
-            ));
-        }
-
+    pub(crate) fn restart(&mut self, now: Instant) -> Result<()> {
+        if self.terminal { return Err(Error::ErrConnectionClosed); }
+        self.native = None;
+        self.suspended = false;
+        self.state = RTCDtlsTransportState::Connecting;
+        if self.path_selected && self.expected_peer.is_some() { self.begin_native(now)?; }
         Ok(())
     }
 
     pub(crate) fn stop(&mut self) -> Result<()> {
-        self.state_change(RTCDtlsTransportState::Closed);
+        self.terminal = true;
+        self.suspend();
+        self.identity = None;
+        self.state = RTCDtlsTransportState::Closed;
         Ok(())
     }
 }
+

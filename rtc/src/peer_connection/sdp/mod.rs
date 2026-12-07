@@ -185,6 +185,89 @@ pub(crate) const SDP_ATTRIBUTE_RID: &str = "rid";
 pub(crate) const SDP_ATTRIBUTE_SIMULCAST: &str = "simulcast";
 pub(crate) const GENERATED_CERTIFICATE_ORIGIN: &str = "WebRTC";
 pub(crate) const MEDIA_SECTION_APPLICATION: &str = "application";
+pub(crate) const SDP_ATTRIBUTE_SFRAME: &str = "sframe";
+// KI's versioned typed SFrame-over-SCTP profile. This is separate from the
+// IETF RTP SFrame media attribute above; version 1 reserves 34 wire bytes.
+pub(crate) const SDP_ATTRIBUTE_DATA_SFRAME: &str = "ki-sframe-data";
+
+/// Enforce the local protected profile independently of peer SDP preferences.
+/// The RTP attribute follows draft-ietf-avtcore-rtp-sframe-03 section 6. Closed
+/// m-sections may omit it; bundle-only port-zero offers are still active.
+pub(crate) fn validate_sframe_description(desc: &SessionDescription) -> Result<()> {
+    if desc.attributes.iter().any(|attribute|
+        attribute.key == SDP_ATTRIBUTE_SFRAME || attribute.key == SDP_ATTRIBUTE_DATA_SFRAME)
+    {
+        return Err(Error::Other("SFrame capabilities must be media-level attributes".into()));
+    }
+    if desc.media_descriptions.iter().filter(|media|
+        media.media_name.media == MEDIA_SECTION_APPLICATION && media_section_is_active(media)
+    ).count() > 1 {
+        return Err(Error::Other("one protected SCTP association may be negotiated".into()));
+    }
+    for media in &desc.media_descriptions {
+        let active = media_section_is_active(media);
+        let sframe: Vec<_> = media.attributes.iter()
+            .filter(|attribute| attribute.key == SDP_ATTRIBUTE_SFRAME).collect();
+        let data_profile: Vec<_> = media.attributes.iter()
+            .filter(|attribute| attribute.key == SDP_ATTRIBUTE_DATA_SFRAME).collect();
+        if sframe.len() > 1 || sframe.iter().any(|attribute| attribute.value.is_some())
+            || data_profile.len() > 1
+            || data_profile.iter().any(|attribute| attribute.value.as_deref() != Some("1"))
+        {
+            return Err(Error::Other("ambiguous or unsupported SFrame capability".into()));
+        }
+        match media.media_name.media.as_str() {
+            "audio" | "video" => {
+                if !data_profile.is_empty() || active && sframe.len() != 1 {
+                    return Err(Error::Other("protected RTP requires the SFrame media profile".into()));
+                }
+            }
+            MEDIA_SECTION_APPLICATION => {
+                if !sframe.is_empty() || active && data_profile.len() != 1 {
+                    return Err(Error::Other("protected SCTP requires KI data SFrame version 1".into()));
+                }
+                let ports: Vec<_> = media.attributes.iter()
+                    .filter(|attribute| attribute.key == "sctp-port").collect();
+                if ports.len() > 1 || active && (ports.len() != 1
+                    || media.attributes.iter().any(|attribute| attribute.key == "sctpmap"))
+                {
+                    return Err(Error::Other("protected SCTP requires one explicit sctp-port".into()));
+                }
+                if let Some(port) = ports.first() {
+                    let text = port.value.as_deref().ok_or_else(||
+                        Error::Other("missing SCTP port value".into()))?;
+                    let value = text.parse::<u16>().map_err(|_|
+                        Error::Other("invalid SCTP port value".into()))?;
+                    if value == 0 || text != value.to_string() {
+                        return Err(Error::Other("SCTP port must be canonical and nonzero".into()));
+                    }
+                }
+                let limits: Vec<_> = media.attributes.iter()
+                    .filter(|attribute| attribute.key == ATTR_KEY_MAX_MESSAGE_SIZE).collect();
+                if limits.len() > 1 || active && limits.len() != 1 {
+                    return Err(Error::Other("protected SCTP requires one explicit wire message-size capability".into()));
+                }
+                if let Some(limit) = limits.first() {
+                    let limit = limit.value.as_deref().ok_or_else(||
+                        Error::Other("missing SCTP wire-size value".into()))?;
+                    let value = limit.parse::<u32>().map_err(|_|
+                        Error::Other("invalid SCTP wire-size value".into()))?;
+                    if limit != value.to_string() || value != 0
+                        && value as usize <= crate::peer_connection::transport::sctp::SFRAME_MESSAGE_OVERHEAD
+                    {
+                        return Err(Error::Other("invalid protected SCTP wire-size capability".into()));
+                    }
+                }
+            }
+            _ => {
+                if !sframe.is_empty() || !data_profile.is_empty() {
+                    return Err(Error::Other("SFrame capability on unsupported media kind".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// TrackDetails represents any media source that can be represented in a SDP
 /// This isn't keyed by SSRC because it also needs to support rid based sources
@@ -578,9 +661,10 @@ pub(crate) fn add_data_media_section(
     .with_value_attribute(ATTR_KEY_MID.to_owned(), params.mid_value)
     .with_property_attribute(RTCRtpTransceiverDirection::Sendrecv.to_string())
     .with_property_attribute("sctp-port:5000".to_owned())
+    .with_value_attribute(SDP_ATTRIBUTE_DATA_SFRAME.to_owned(), "1".to_owned())
     .with_value_attribute(
         "max-message-size".to_owned(),
-        format!("{}", params.sctp_max_message_size),
+        crate::peer_connection::transport::sctp::protected_wire_limit(params.sctp_max_message_size)?.to_string(),
     )
     .with_ice_credentials(
         params.ice_params.username_fragment,
@@ -649,6 +733,7 @@ where
                     ice_params.password.clone(),
                 )
                 .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned())
+                .with_property_attribute(SDP_ATTRIBUTE_SFRAME.to_owned())
                 .with_property_attribute(ATTR_KEY_RTCPRSIZE.to_owned());
 
         let codecs = transceiver.get_codecs(media_engine);
@@ -1139,6 +1224,7 @@ where
             d = d.with_value_attribute(ATTR_KEY_GROUP.to_owned(), bundle_value);
         }
 
+        validate_sframe_description(&d)?;
         Ok(d)
     }
 }
@@ -1269,7 +1355,7 @@ pub(crate) fn is_lite_set(desc: &SessionDescription) -> bool {
 
 pub(crate) fn get_application_media_section_sctp_port(desc: &SessionDescription) -> Option<u16> {
     for m in &desc.media_descriptions {
-        if m.media_name.media == MEDIA_SECTION_APPLICATION {
+        if m.media_name.media == MEDIA_SECTION_APPLICATION && media_section_is_active(m) {
             return if let Some(sctp_port_attr) =
                 m.attributes.iter().find(|attr| attr.key == "sctp-port")
             {
@@ -1299,7 +1385,7 @@ pub(crate) fn get_application_media_section_sctp_port(desc: &SessionDescription)
 pub(crate) fn get_application_media_section_max_message_size(
     desc: &SessionDescription,
 ) -> Option<u32> {
-    get_application_media(desc)?
+    get_active_application_media(desc)?
         .attribute(ATTR_KEY_MAX_MESSAGE_SIZE)??
         .parse()
         .ok()
@@ -1325,6 +1411,20 @@ pub(crate) fn get_application_media(desc: &SessionDescription) -> Option<&MediaD
     desc.media_descriptions
         .iter()
         .find(|media_description| media_description.media_name.media == MEDIA_SECTION_APPLICATION)
+}
+
+fn media_section_is_active(media: &MediaDescription) -> bool {
+    media.media_name.port.value != 0
+        || media.attributes.iter().any(|attribute| attribute.key == "bundle-only")
+}
+
+fn get_active_application_media(desc: &SessionDescription) -> Option<&MediaDescription> {
+    desc.media_descriptions.iter().find(|media|
+        media.media_name.media == MEDIA_SECTION_APPLICATION && media_section_is_active(media))
+}
+
+pub(crate) fn has_active_data_channel(desc: &SessionDescription) -> bool {
+    get_active_application_media(desc).is_some()
 }
 
 /// have_data_channel return MediaDescription with MediaName equal application
@@ -1479,3 +1579,4 @@ pub(crate) fn has_ice_trickle_option(desc: &SessionDescription) -> bool {
 
     false
 }
+

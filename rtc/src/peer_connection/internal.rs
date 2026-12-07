@@ -31,6 +31,7 @@ where
         media_engine: MediaEngine,
         setting_engine: SettingEngine,
         interceptor: I,
+        authenticator: std::sync::Arc<dyn super::security::DtlsPeerAuthenticator>,
     ) -> Result<Self> {
         configuration.validate()?;
 
@@ -100,7 +101,7 @@ where
 
         // Create Pipeline Context
         let ice_handler_context = IceHandlerContext::new(ice_transport);
-        let dtls_handler_context = DtlsHandlerContext::new(dtls_transport);
+        let dtls_handler_context = DtlsHandlerContext::new(dtls_transport, authenticator);
         let sctp_handler_context = SctpHandlerContext::new(sctp_transport);
 
         let pipeline_context = PipelineContext {
@@ -135,6 +136,11 @@ where
             ice_restart_requested: None,
             negotiation_needed_state: NegotiationNeededState::Empty,
             is_negotiation_ongoing: false,
+            terminal_stopped: false,
+            security_suspended: false,
+            security_retirement_complete: false,
+            used_data_channel_ids: HashSet::new(),
+            pending_data_channel_closes: HashSet::new(),
         })
     }
 
@@ -840,8 +846,8 @@ where
         // Create map of ids so we can compare without double-looping each time.
         let ids: HashSet<RTCDataChannelId> = self.data_channels.keys().cloned().collect();
         let max = self.sctp_transport().max_channels();
-        while id < max - 1 {
-            if ids.contains(&id) {
+        while id < max.saturating_sub(1) {
+            if ids.contains(&id) || self.used_data_channel_ids.contains(&id) || self.pending_data_channel_closes.contains(&id) {
                 id += 2;
             } else {
                 return Ok(id);
@@ -1413,3 +1419,4 @@ where
         Ok((track, send_encodings, codec_preferences))
     }
 }
+

@@ -68,7 +68,8 @@ impl ChannelData {
             buf[CHANNEL_DATA_NUMBER_SIZE],
             buf[CHANNEL_DATA_NUMBER_SIZE + 1],
         ]) as usize;
-        if l > buf[CHANNEL_DATA_HEADER_SIZE..].len() {
+        let unpadded = CHANNEL_DATA_HEADER_SIZE + l;
+        if unpadded > buf.len() || buf.len() > nearest_padded_value_length(unpadded) {
             return Err(Error::ErrBadChannelDataLength);
         }
         self.data = buf[CHANNEL_DATA_HEADER_SIZE..CHANNEL_DATA_HEADER_SIZE + l].to_vec();
@@ -98,7 +99,7 @@ impl ChannelData {
         if u16::from_be_bytes([
             buf[CHANNEL_DATA_NUMBER_SIZE],
             buf[CHANNEL_DATA_NUMBER_SIZE + 1],
-        ]) > buf[CHANNEL_DATA_HEADER_SIZE..].len() as u16
+        ]) as usize > buf[CHANNEL_DATA_HEADER_SIZE..].len()
         {
             return false;
         }
@@ -108,3 +109,4 @@ impl ChannelData {
         num.valid()
     }
 }
+

@@ -90,6 +90,11 @@ impl Default for Registry<NoopInterceptor> {
 }
 
 impl<P: Interceptor> Registry<P> {
+    /// Retire the bound chain's old cryptographic epoch before reusing it.
+    pub fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.inner.retire_epoch()
+    }
+
     /// Create a registry from an existing interceptor.
     ///
     /// # Example
@@ -280,3 +285,4 @@ mod tests {
         assert_eq!(chain.inner.name, "first");
     }
 }
+

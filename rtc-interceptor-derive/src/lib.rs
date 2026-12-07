@@ -231,6 +231,7 @@ pub fn interceptor(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Interceptor method names
     let interceptor_method_names = [
+        "retire_epoch",
         "bind_local_stream",
         "unbind_local_stream",
         "bind_remote_stream",
@@ -449,3 +450,4 @@ fn generate_interceptor_methods(override_methods: &[Ident]) -> proc_macro2::Toke
 
     methods
 }
+

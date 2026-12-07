@@ -61,6 +61,9 @@ impl Chunks {
 
     // Concat all fragments into the buffer
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
+        let total = self.chunks.iter().try_fold(0usize, |size, chunk|
+            size.checked_add(chunk.user_data.len()).filter(|next| *next <= buf.len())
+        ).ok_or(Error::ErrShortBuffer)?;
         let mut n_written = 0;
         for c in &self.chunks {
             let to_copy = c.user_data.len();
@@ -71,7 +74,7 @@ impl Chunks {
                 return Err(Error::ErrShortBuffer);
             }
         }
-        Ok(n_written)
+        Ok(total)
     }
 
     pub fn next(&mut self, max_length: usize) -> Option<Chunk> {
@@ -166,7 +169,7 @@ impl Chunks {
                 //   used by the receiver to reassemble the message.  This means that the
                 //   TSNs for each fragment of a fragmented user message MUST be strictly
                 //   sequential.
-                if c.tsn != last_tsn + 1 {
+                if c.tsn != last_tsn.wrapping_add(1) {
                     // mid or end fragment is missing
                     return false;
                 }
@@ -205,6 +208,44 @@ impl ReassemblyQueue {
             unordered_chunks: vec![],
             n_bytes: 0,
         }
+    }
+
+    /// Bound message reassembly before acknowledging or retaining a fragment.
+    /// Unordered fragments use contiguous TSNs, with B/E flags delimiting each
+    /// message; a fragment filling a gap must also fit the merged message.
+    pub(crate) fn validate_chunk(&self, chunk: &ChunkPayloadData, limit: usize) -> Result<()> {
+        let exceeds_limit = || Error::Other("SCTP message exceeds the negotiated wire limit".into());
+        if chunk.user_data.len() > limit {
+            return Err(exceeds_limit());
+        }
+        if !chunk.unordered {
+            if let Some(message) = self.ordered.iter()
+                .find(|message| message.ssn == chunk.stream_sequence_number) {
+                message.chunks.iter().try_fold(chunk.user_data.len(), |size, fragment|
+                    size.checked_add(fragment.user_data.len()).filter(|next| *next <= limit)
+                ).ok_or_else(exceeds_limit)?;
+            }
+            return Ok(());
+        }
+
+        let insertion = self.unordered_chunks.iter()
+            .position(|fragment| sna32gt(fragment.tsn, chunk.tsn))
+            .unwrap_or(self.unordered_chunks.len());
+        let fragments = self.unordered_chunks[..insertion].iter()
+            .chain(std::iter::once(chunk))
+            .chain(self.unordered_chunks[insertion..].iter());
+        let mut previous: Option<&ChunkPayloadData> = None;
+        let mut size = 0usize;
+        for fragment in fragments {
+            if previous.is_none_or(|last| fragment.beginning_fragment || last.ending_fragment
+                || fragment.tsn != last.tsn.wrapping_add(1)) {
+                size = 0;
+            }
+            size = size.checked_add(fragment.user_data.len())
+                .filter(|next| *next <= limit).ok_or_else(exceeds_limit)?;
+            previous = Some(fragment);
+        }
+        Ok(())
     }
 
     pub(crate) fn push(&mut self, chunk: ChunkPayloadData) -> bool {
@@ -280,7 +321,7 @@ impl ReassemblyQueue {
             }
 
             // Check if contiguous in TSN
-            if c.tsn != last_tsn + 1 {
+            if c.tsn != last_tsn.wrapping_add(1) {
                 start_idx = -1;
                 continue;
             }
@@ -435,4 +476,11 @@ impl ReassemblyQueue {
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
     }
+
+    pub(crate) fn fragment_count(&self) -> usize {
+        self.ordered.iter().chain(self.unordered.iter())
+            .fold(self.unordered_chunks.len(), |count, message|
+                count.saturating_add(message.chunks.len()))
+    }
 }
+

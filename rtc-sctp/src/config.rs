@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: u32 = 262144;
 #[derive(Debug, Clone)]
 pub struct TransportConfig {
     sctp_port: u16,
+    remote_sctp_port: Option<u16>,
     max_receive_buffer_size: u32,
     max_message_size: u32,
     max_num_outbound_streams: u16,
@@ -29,6 +30,7 @@ impl Default for TransportConfig {
     fn default() -> Self {
         TransportConfig {
             sctp_port: 5000,
+            remote_sctp_port: None,
             max_receive_buffer_size: INITIAL_RECV_BUF_SIZE,
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             max_num_outbound_streams: u16::MAX,
@@ -41,6 +43,12 @@ impl Default for TransportConfig {
 impl TransportConfig {
     pub fn with_sctp_port(mut self, value: u16) -> Self {
         self.sctp_port = value;
+        self
+    }
+
+    /// Pin a remote port negotiated by the enclosing authenticated transport.
+    pub fn with_remote_sctp_port(mut self, value: u16) -> Self {
+        self.remote_sctp_port = Some(value);
         self
     }
 
@@ -71,6 +79,10 @@ impl TransportConfig {
 
     pub fn sctp_port(&self) -> u16 {
         self.sctp_port
+    }
+
+    pub fn remote_sctp_port(&self) -> Option<u16> {
+        self.remote_sctp_port
     }
 
     pub fn max_receive_buffer_size(&self) -> u32 {
@@ -205,6 +217,11 @@ impl ServerConfig {
             concurrent_associations: 100_000,
         }
     }
+
+    pub fn with_max_associations(mut self, limit: u32) -> Self {
+        self.concurrent_associations = limit;
+        self
+    }
 }
 
 /// Configuration for outgoing associations
@@ -232,3 +249,4 @@ impl ClientConfig {
         }
     }
 }
+

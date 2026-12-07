@@ -6,12 +6,16 @@ pub mod permission;
 mod proto;
 pub mod relay;
 pub mod transaction;
+mod tls_admission;
+
+pub use tls_admission::TlsChannelAdmission;
 
 use bytes::BytesMut;
 use log::{debug, trace};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
+use zeroize::Zeroizing;
 
 use stun::attributes::*;
 use stun::integrity::*;
@@ -40,6 +44,9 @@ use stun::fingerprint::FINGERPRINT;
 const DEFAULT_RTO_IN_MS: u64 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
+const MAX_WRITE_QUEUE_SIZE: usize = 1024;
+const MAX_CONTROL_MESSAGE_SIZE: usize = 20 + u16::MAX as usize;
+const MAX_RELAY_ALLOCATIONS: usize = 16;
 
 pub type RelayedAddr = SocketAddr;
 pub type ReflexiveAddr = SocketAddr;
@@ -95,8 +102,11 @@ pub struct Client {
     turn_serv_addr: Option<SocketAddr>,
     local_addr: SocketAddr,
     transport_protocol: TransportProtocol,
+    relay_protocol: TransportProtocol,
+    tls_admission: Option<TlsChannelAdmission>,
+    closed: bool,
     username: Username,
-    password: String,
+    password: Zeroizing<String>,
     realm: Realm,
     integrity: MessageIntegrity,
     software: Software,
@@ -112,6 +122,22 @@ pub struct Client {
 impl Client {
     /// new returns a new Client instance. listeningAddress is the address and port to listen on, default "0.0.0.0:0"
     pub fn new(config: ClientConfig) -> Result<Self> {
+        if !config.turn_serv_addr.is_empty() || !config.username.is_empty() || !config.password.is_empty() || !config.realm.is_empty() {
+            return Err(Error::Other("TURN credentials require a live hybrid TLS channel".to_owned()));
+        }
+        Self::construct(config, None)
+    }
+
+    /// Keep the UDP peer allocation independent of its authenticated TLS/TCP hop.
+    pub fn new_protected(config: ClientConfig, admission: TlsChannelAdmission) -> Result<Self> {
+        admission.check()?;
+        if config.turn_serv_addr.is_empty() || config.transport_protocol != TransportProtocol::UDP {
+            return Err(Error::Other("Protected TURN requires a UDP peer allocation".to_owned()));
+        }
+        Self::construct(config, Some(admission))
+    }
+
+    fn construct(config: ClientConfig, admission: Option<TlsChannelAdmission>) -> Result<Self> {
         let stun_serv_addr = if config.stun_serv_addr.is_empty() {
             None
         } else {
@@ -130,19 +156,27 @@ impl Client {
             )?)
         };
 
+        if let Some(admission) = &admission {
+            if !turn_serv_addr.is_some_and(|peer| admission.matches(config.local_addr, peer)) {
+                return Err(Error::Other("TURN TLS channel address mismatch".to_owned()));
+            }
+        }
         Ok(Client {
             stun_serv_addr,
             turn_serv_addr,
             local_addr: config.local_addr,
-            transport_protocol: config.transport_protocol,
+            transport_protocol: if admission.is_some() { TransportProtocol::TCP } else { config.transport_protocol },
+            relay_protocol: config.transport_protocol,
+            tls_admission: admission,
+            closed: false,
             username: Username::new(ATTR_USERNAME, config.username),
-            password: config.password,
+            password: Zeroizing::new(config.password),
             realm: Realm::new(ATTR_REALM, config.realm),
             software: Software::new(ATTR_SOFTWARE, config.software),
             tr_map: TransactionMap::new(),
             binding_mgr: BindingManager::new(),
             rto_in_ms: if config.rto_in_ms != 0 {
-                config.rto_in_ms
+                config.rto_in_ms.clamp(1, 1600)
             } else {
                 DEFAULT_RTO_IN_MS
             },
@@ -162,6 +196,10 @@ impl Client {
     // If not handled, it is assumed that the packet is application data.
     // If an error is returned, the caller should discard the packet regardless.
     fn handle_inbound(&mut self, data: &[u8], from: SocketAddr) -> Result<()> {
+        self.check_transport()?;
+        if data.len() > MAX_CONTROL_MESSAGE_SIZE || self.events.len() >= MAX_READ_QUEUE_SIZE {
+            return Err(Error::Other("TURN receive queue or message limit exceeded".to_owned()));
+        }
         // +-------------------+-------------------------------+
         // |   Return Values   |                               |
         // +-------------------+       Meaning / Action        |
@@ -200,11 +238,7 @@ impl Client {
         msg.decode()?;
 
         if msg.typ.class == CLASS_REQUEST {
-            return Err(Error::Other(format!(
-                "{:?} : {}",
-                Error::ErrUnexpectedStunrequestMessage,
-                msg
-            )));
+            return Err(Error::ErrUnexpectedStunrequestMessage);
         }
 
         if msg.typ.class == CLASS_INDICATION {
@@ -235,7 +269,7 @@ impl Client {
 
         if self.tr_map.find(&msg.transaction_id).is_none() {
             // silently discard
-            debug!("no transaction for {}", msg);
+            debug!("discarding unmatched STUN transaction");
             return Ok(());
         }
 
@@ -334,6 +368,7 @@ impl Client {
     }
 
     pub fn relay(&mut self, relayed_addr: SocketAddr) -> Result<Relay<'_>> {
+        self.check_transport()?;
         if !self.relays.contains_key(&relayed_addr) {
             Err(Error::ErrStreamNotExisted)
         } else {
@@ -347,6 +382,7 @@ impl Client {
     /// send_binding_request_to sends a new STUN request to the given transport address
     /// return key to find out corresponding Event either BindingResponse or BindingRequestTimeout
     pub fn send_binding_request_to(&mut self, to: SocketAddr) -> Result<TransactionId> {
+        self.check_transport()?;
         let msg = {
             let attrs: Vec<Box<dyn Setter>> = if !self.software.text.is_empty() {
                 vec![
@@ -364,7 +400,7 @@ impl Client {
         };
 
         debug!("client.SendBindingRequestTo call PerformTransaction 1");
-        Ok(self.perform_transaction(&msg, to, TransactionType::BindingRequest))
+        self.perform_transaction(&msg, to, TransactionType::BindingRequest)
     }
 
     /// send_binding_request sends a new STUN request to the STUN server
@@ -431,12 +467,14 @@ impl Client {
     */
     /// Allocate sends a TURN allocation request to the given transport address
     pub fn allocate(&mut self) -> Result<TransactionId> {
+        self.check_transport()?;
+        self.tls_admission.as_ref().ok_or_else(|| Error::Other("TURN requires hybrid TLS admission".to_owned()))?.check()?;
         let mut msg = Message::new();
         msg.build(&[
             Box::new(TransactionId::new()),
             Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
             Box::new(RequestedTransport {
-                protocol: if self.transport_protocol == TransportProtocol::UDP {
+                protocol: if self.relay_protocol == TransportProtocol::UDP {
                     PROTO_UDP
                 } else {
                     PROTO_TCP
@@ -450,7 +488,7 @@ impl Client {
             &msg,
             self.turn_server_addr()?,
             TransactionType::AllocateAttempt,
-        );
+        )?;
         tid.0[TRANSACTION_ID_SIZE - 1] = tid.0[TRANSACTION_ID_SIZE - 1].wrapping_add(1);
         Ok(tid)
     }
@@ -483,7 +521,7 @@ impl Client {
                 self.integrity = MessageIntegrity::new_long_term_integrity(
                     self.username.text.clone(),
                     self.realm.text.clone(),
-                    self.password.clone(),
+                    self.password.to_string(),
                 );
 
                 let mut msg = Message::new();
@@ -498,7 +536,7 @@ impl Client {
                     Box::new(tid),
                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
                     Box::new(RequestedTransport {
-                        protocol: if self.transport_protocol == TransportProtocol::UDP {
+                        protocol: if self.relay_protocol == TransportProtocol::UDP {
                             PROTO_UDP
                         } else {
                             PROTO_TCP
@@ -516,7 +554,7 @@ impl Client {
                     &msg,
                     self.turn_server_addr()?,
                     TransactionType::AllocateRequest(nonce),
-                );
+                )?;
             }
             TransactionType::AllocateRequest(nonce) => {
                 if response.typ.class == CLASS_ERROR_RESPONSE {
@@ -540,6 +578,9 @@ impl Client {
                 let mut lifetime = Lifetime::default();
                 lifetime.get_from(&response)?;
 
+                if !self.relays.contains_key(&relayed_addr) && self.relays.len() >= MAX_RELAY_ALLOCATIONS {
+                    return Err(Error::Other("TURN allocation limit exceeded".to_owned()));
+                }
                 self.relays.insert(
                     relayed_addr,
                     RelayState::new(relayed_addr, self.integrity.clone(), nonce, lifetime.0),
@@ -570,7 +611,14 @@ impl Client {
     }
 
     /// WriteTo sends data to the specified destination using the base socket.
-    fn write_to(&mut self, data: &[u8], remote: SocketAddr) {
+    fn write_to(&mut self, data: &[u8], remote: SocketAddr) -> Result<()> {
+        self.check_transport()?;
+        if data.len() > MAX_CONTROL_MESSAGE_SIZE || self.transmits.len() >= MAX_WRITE_QUEUE_SIZE {
+            return Err(Error::Other("TURN transmit queue or message limit exceeded".to_owned()));
+        }
+        if self.tls_admission.as_ref().is_some_and(|admission| !admission.matches(self.local_addr, remote)) {
+            return Err(Error::Other("TURN TLS destination mismatch".to_owned()));
+        }
         self.transmits.push_back(TransportMessage {
             now: Instant::now(),
             transport: TransportContext {
@@ -581,6 +629,7 @@ impl Client {
             },
             message: BytesMut::from(data),
         });
+        Ok(())
     }
 
     // PerformTransaction performs STUN transaction
@@ -589,7 +638,14 @@ impl Client {
         msg: &Message,
         to: SocketAddr,
         transaction_type: TransactionType,
-    ) -> TransactionId {
+    ) -> Result<TransactionId> {
+        self.check_transport()?;
+        if msg.raw.len() > MAX_CONTROL_MESSAGE_SIZE || self.transmits.len() >= MAX_WRITE_QUEUE_SIZE {
+            return Err(Error::Other("TURN transmit queue or message limit exceeded".to_owned()));
+        }
+        if self.tls_admission.as_ref().is_some_and(|admission| !admission.matches(self.local_addr, to)) {
+            return Err(Error::Other("TURN TLS destination mismatch".to_owned()));
+        }
         let tr = Transaction::new(TransactionConfig {
             transaction_id: msg.transaction_id,
             transaction_type,
@@ -604,10 +660,25 @@ impl Client {
             "start {} transaction {:?} to {}",
             msg.typ, msg.transaction_id, tr.peer_addr
         );
-        self.tr_map.insert(msg.transaction_id, tr);
+        if !self.tr_map.insert(msg.transaction_id, tr) {
+            return Err(Error::Other("TURN transaction limit or collision".to_owned()));
+        }
 
-        self.write_to(&msg.raw, to);
+        if let Err(error) = self.write_to(&msg.raw, to) {
+            self.tr_map.delete(&msg.transaction_id);
+            return Err(error);
+        }
 
-        msg.transaction_id
+        Ok(msg.transaction_id)
+    }
+
+    fn check_transport(&self) -> Result<()> {
+        if self.closed { return Err(Error::ErrConnClosed); }
+        match &self.tls_admission {
+            Some(admission) => admission.check(),
+            None if self.turn_serv_addr.is_none() => Ok(()),
+            None => Err(Error::Other("TURN requires hybrid TLS admission".to_owned())),
+        }
     }
 }
+

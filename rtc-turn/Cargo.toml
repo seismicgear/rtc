@@ -18,6 +18,8 @@ sansio.workspace = true
 
 bytes.workspace = true
 log.workspace = true
+zeroize.workspace = true
+rustls = { version = "=0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 
 [dev-dependencies]
 env_logger.workspace = true
@@ -27,6 +29,7 @@ clap.workspace = true
 criterion.workspace = true
 crossbeam-channel = "0.5"
 ctrlc.workspace = true
+rustls-platform-verifier = "=0.7.1"
 
 [features]
 metrics = []
@@ -39,3 +42,4 @@ harness = false
 name = "turn_client_udp"
 path = "examples/turn_client_udp.rs"
 bench = false
+

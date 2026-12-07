@@ -179,6 +179,17 @@ impl<P> ReceiverReportInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> ReceiverReportInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.read_queue.clear();
+        self.write_queue.clear();
+        for stream in self.streams.values_mut() {
+            stream.retire_epoch();
+        }
+        self.eto = Instant::now() + self.interval;
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(rtcp_packets) = &msg.message {
             for rtcp_packet in rtcp_packets {
@@ -839,3 +850,4 @@ mod tests {
         }
     }
 }
+

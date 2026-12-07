@@ -1,4 +1,6 @@
 use crate::peer_connection::event::RTCEventInternal;
+use crate::peer_connection::security::PeerSecurityGate;
+use std::sync::Arc;
 use crate::peer_connection::event::RTCPeerConnectionEvent;
 use crate::peer_connection::event::data_channel_event::RTCDataChannelEvent;
 use crate::peer_connection::handler::DEFAULT_TIMEOUT_DURATION;
@@ -44,11 +46,12 @@ impl SctpHandlerContext {
 /// SctpHandler implements SCTP Protocol handling
 pub(crate) struct SctpHandler<'a> {
     ctx: &'a mut SctpHandlerContext,
+    security: Arc<PeerSecurityGate>,
 }
 
 impl<'a> SctpHandler<'a> {
-    pub(crate) fn new(ctx: &'a mut SctpHandlerContext) -> Self {
-        SctpHandler { ctx }
+    pub(crate) fn new(ctx: &'a mut SctpHandlerContext, security: Arc<PeerSecurityGate>) -> Self {
+        SctpHandler { ctx, security }
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -72,6 +75,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
         if let RTCMessageInternal::Dtls(DTLSMessage::Raw(dtls_message)) = msg.message {
+            self.security.check()?;
             debug!("recv sctp RAW {:?}", msg.transport.peer_addr);
 
             if self.ctx.sctp_transport.sctp_endpoint.is_none() {
@@ -246,11 +250,13 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
+        if self.security.check().is_err() { self.ctx.read_outs.clear(); return None; }
         self.ctx.read_outs.pop_front()
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
         if let RTCMessageInternal::Dtls(DTLSMessage::Sctp(message)) = msg.message {
+            self.security.check()?;
             debug!(
                 "send sctp data channel message to {:?}",
                 msg.transport.peer_addr
@@ -359,12 +365,15 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
+        if self.security.check().is_err() { self.ctx.write_outs.clear(); return None; }
         self.ctx.write_outs.pop_front()
     }
 
     fn handle_event(&mut self, evt: RTCEventInternal) -> Result<()> {
         // DTLSHandshakeComplete is not terminated here since SRTP handler needs it
         if let RTCEventInternal::DTLSHandshakeComplete(_, _) = &evt {
+            self.security.check()?;
+            self.ctx.sctp_transport.restart_after_rekey()?;
             debug!("sctp recv dtls handshake complete");
 
             if let Some(sctp_transport_config) =
@@ -401,6 +410,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        if self.security.check().is_err() { return Ok(()); }
         if self.ctx.sctp_transport.sctp_endpoint.is_none() {
             return Ok(());
         }
@@ -452,6 +462,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
+        if self.security.check().is_err() { return None; }
         let max_eto = Instant::now() + DEFAULT_TIMEOUT_DURATION;
         let mut eto = max_eto;
 
@@ -467,7 +478,8 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn close(&mut self) -> Result<()> {
-        Ok(())
+        self.ctx.read_outs.clear(); self.ctx.write_outs.clear(); self.ctx.event_outs.clear();
+        self.ctx.sctp_transport.stop()
     }
 }
 
@@ -485,3 +497,4 @@ fn split_transmit(transmit: TransportMessage<Payload>) -> Vec<TransportMessage<P
 
     transmits
 }
+

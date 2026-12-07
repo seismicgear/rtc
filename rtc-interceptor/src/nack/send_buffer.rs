@@ -20,6 +20,12 @@ pub(crate) struct SendBuffer {
 }
 
 impl SendBuffer {
+    pub(crate) fn retire_epoch(&mut self) {
+        self.packets.fill(None);
+        self.highest_added = 0;
+        self.started = false;
+    }
+
     /// Create a new send buffer with the specified size.
     ///
     /// Size must be a power of 2 between 1 and 32768 (inclusive).
@@ -238,3 +244,4 @@ mod tests {
         assert!(buf.get(2).is_some());
     }
 }
+

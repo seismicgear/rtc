@@ -1,4 +1,6 @@
 use crate::peer_connection::event::RTCEventInternal;
+use crate::peer_connection::security::PeerSecurityGate;
+use std::sync::Arc;
 use crate::peer_connection::message::internal::{
     RTCMessageInternal, RTPMessage, TaggedRTCMessageInternal,
 };
@@ -25,11 +27,12 @@ pub(crate) struct SrtpHandlerContext {
 /// SrtpHandler implements SRTP/RTP/RTCP Protocols handling
 pub(crate) struct SrtpHandler<'a> {
     ctx: &'a mut SrtpHandlerContext,
+    security: Arc<PeerSecurityGate>,
 }
 
 impl<'a> SrtpHandler<'a> {
-    pub(crate) fn new(ctx: &'a mut SrtpHandlerContext) -> Self {
-        SrtpHandler { ctx }
+    pub(crate) fn new(ctx: &'a mut SrtpHandlerContext, security: Arc<PeerSecurityGate>) -> Self {
+        SrtpHandler { ctx, security }
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -48,6 +51,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
 
     fn handle_read(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
         if let RTCMessageInternal::Rtp(RTPMessage::Raw(message)) = msg.message {
+            self.security.check()?;
             debug!("srtp read {:?}", msg.transport.peer_addr);
 
             #[allow(clippy::collapsible_else_if)]
@@ -99,11 +103,13 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn poll_read(&mut self) -> Option<Self::Rout> {
+        if self.security.check().is_err() { self.ctx.read_outs.clear(); return None; }
         self.ctx.read_outs.pop_front()
     }
 
     fn handle_write(&mut self, msg: TaggedRTCMessageInternal) -> Result<()> {
         if let RTCMessageInternal::Rtp(message) = msg.message {
+            self.security.check()?;
             debug!("srtp write {:?}", msg.transport.peer_addr);
 
             let encrypted = match message {
@@ -159,6 +165,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
+        if self.security.check().is_err() { self.ctx.write_outs.clear(); return None; }
         self.ctx.write_outs.pop_front()
     }
 
@@ -166,6 +173,7 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
         if let RTCEventInternal::DTLSHandshakeComplete(local_srtp_context, remote_srtp_context) =
             &mut evt
         {
+            self.security.check()?;
             debug!("srtp recv dtls handshake complete");
 
             self.ctx.local_srtp_context = local_srtp_context.take();
@@ -190,6 +198,10 @@ impl<'a> sansio::Protocol<TaggedRTCMessageInternal, TaggedRTCMessageInternal, RT
     }
 
     fn close(&mut self) -> Result<()> {
+        self.ctx.local_srtp_context = None;
+        self.ctx.remote_srtp_context = None;
+        self.ctx.read_outs.clear(); self.ctx.write_outs.clear(); self.ctx.event_outs.clear();
         Ok(())
     }
 }
+

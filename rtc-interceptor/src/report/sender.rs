@@ -195,6 +195,17 @@ impl<P> SenderReportInterceptor<P> {
 #[interceptor]
 impl<P: Interceptor> SenderReportInterceptor<P> {
     #[overrides]
+    fn retire_epoch(&mut self) -> shared::error::Result<()> {
+        self.read_queue.clear();
+        self.write_queue.clear();
+        for stream in self.streams.values_mut() {
+            stream.retire_epoch();
+        }
+        self.eto = Instant::now() + self.interval;
+        self.inner.retire_epoch()
+    }
+
+    #[overrides]
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtp(rtp_packet) = &msg.message
             && let Some(stream) = self.streams.get_mut(&rtp_packet.header.ssrc)
@@ -641,3 +652,4 @@ mod tests {
         assert!(timeout.is_some());
     }
 }
+

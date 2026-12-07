@@ -9,6 +9,7 @@ pub mod padding;
 
 use std::convert::TryFrom;
 use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 
 use der_parser::oid;
 use der_parser::oid::Oid;
@@ -147,12 +148,30 @@ pub enum CryptoPrivateKeyKind {
 }
 
 /// Private key.
-#[derive(Debug)]
 pub struct CryptoPrivateKey {
     /// Keypair.
     pub kind: CryptoPrivateKeyKind,
     /// DER-encoded keypair.
     pub serialized_der: Vec<u8>,
+}
+
+impl std::fmt::Debug for CryptoPrivateKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let algorithm = match &self.kind {
+            CryptoPrivateKeyKind::Ed25519(_) => "Ed25519",
+            CryptoPrivateKeyKind::Ecdsa256(_) => "ECDSA-P256",
+            CryptoPrivateKeyKind::Rsa256(_) => "RSA",
+        };
+        formatter.debug_struct("CryptoPrivateKey")
+            .field("algorithm", &algorithm)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CryptoPrivateKey {
+    fn drop(&mut self) {
+        self.serialized_der.zeroize();
+    }
 }
 
 impl PartialEq for CryptoPrivateKey {
@@ -217,14 +236,14 @@ impl TryFrom<&KeyPair> for CryptoPrivateKey {
 
 impl CryptoPrivateKey {
     pub fn from_key_pair(key_pair: &KeyPair) -> Result<Self> {
-        let serialized_der = key_pair.serialize_der();
+        let mut serialized_der = Zeroizing::new(key_pair.serialize_der());
         if key_pair.is_compatible(&rcgen::PKCS_ED25519) {
             Ok(CryptoPrivateKey {
                 kind: CryptoPrivateKeyKind::Ed25519(
                     Ed25519KeyPair::from_pkcs8_maybe_unchecked(&serialized_der)
                         .map_err(|e| Error::Other(e.to_string()))?,
                 ),
-                serialized_der,
+                serialized_der: std::mem::take(&mut *serialized_der),
             })
         } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
             Ok(CryptoPrivateKey {
@@ -236,7 +255,7 @@ impl CryptoPrivateKey {
                     )
                     .map_err(|e| Error::Other(e.to_string()))?,
                 ),
-                serialized_der,
+                serialized_der: std::mem::take(&mut *serialized_der),
             })
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             Ok(CryptoPrivateKey {
@@ -244,7 +263,7 @@ impl CryptoPrivateKey {
                     ring::rsa::KeyPair::from_pkcs8(&serialized_der)
                         .map_err(|e| Error::Other(e.to_string()))?,
                 ),
-                serialized_der,
+                serialized_der: std::mem::take(&mut *serialized_der),
             })
         } else {
             Err(Error::Other("Unsupported key_pair".to_owned()))
@@ -526,3 +545,4 @@ mod test {
         Ok(())
     }
 }
+

@@ -1,0 +1,3 @@
+[submodule "rtc-dtls/vendor/boringssl"]
+	path = rtc-dtls/vendor/boringssl
+	url = https://github.com/google/boringssl.git
